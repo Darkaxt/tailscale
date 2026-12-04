@@ -41,6 +41,7 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/hostinfo"
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"tailscale.com/net/tstun"
 	"tailscale.com/net/udprelay/status"
@@ -210,7 +211,9 @@ func TestExpectedFeaturesLinked(t *testing.T) {
 func TestCollectPanic(t *testing.T) {
 	tstest.Parallel(t)
 	env := NewTestEnv(t)
-	n := NewTestNode(t, env)
+	// Use userspace mode, not the Windows service: the service's crash
+	// detector reads its uploaded logs, which include the replayed panic.
+	n := NewTestNode(t, env, TUNMode(false))
 
 	// Wait for the binary to be executable, working around a
 	// mysterious ETXTBSY on GitHub Actions.
@@ -219,25 +222,21 @@ func TestCollectPanic(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	logsDir := t.TempDir()
-	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
+	// Panic once at startup, after logtail has been set up to capture
+	// stderr to its on-disk buffer.
+	cmd := exec.Command(env.daemon, "--statedir="+n.dir, "--tun=userspace-networking")
 	cmd.Env = append(os.Environ(),
 		"TS_PLEASE_PANIC=1",
 		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
+		"TS_LOGS_DIR="+n.dir,
 	)
 	got, _ := cmd.CombinedOutput() // we expect it to fail, ignore err
 	t.Logf("initial run: %s", got)
 
-	// Now we run it again, and on start, it will upload the logs to logcatcher.
-	cmd = exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir)
-	cmd.Env = append(os.Environ(),
-		"TS_LOG_TARGET="+n.env.LogCatcherServer.URL,
-		"TS_LOGS_DIR="+logsDir,
-	)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("cleanup failed: %v: %q", err, out)
-	}
+	// Now start it normally. On start, it uploads the previous run's logs,
+	// including the panic, to the logcatcher.
+	d := n.StartDaemon()
+	defer d.MustCleanShutdown(t)
 	if err := tstest.WaitFor(20*time.Second, func() error {
 		const sub = `panic`
 		if !n.env.LogCatcher.logsContains(mem.S(sub)) {
@@ -246,6 +245,38 @@ func TestCollectPanic(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestCleanupDoesNotUploadLogs verifies that "tailscaled --cleanup" doesn't
+// start logtail. Service managers such as systemd run it without the main
+// daemon's flags, so it can't honor --no-logs-no-support.
+// See tailscale/tailscale#22836.
+func TestCleanupDoesNotUploadLogs(t *testing.T) {
+	tstest.Parallel(t)
+	env := NewTestEnv(t)
+	// This node never runs as a daemon, so it doesn't need a TUN slot.
+	n := NewTestNode(t, env, TUNMode(false))
+	if err := n.awaitTailscaledRunnable(); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(env.daemon, "--cleanup", "--statedir="+n.dir, "--tun=userspace-networking")
+	cmd.Env = append(os.Environ(), n.daemonEnv(runtime.GOOS)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cleanup failed: %v: %q", err, out)
+	}
+	if got := env.LogCatcher.numRequests(); got != 0 {
+		t.Errorf("logcatcher got %d requests from --cleanup; want 0; logs: %s", got, env.LogCatcher.logsString())
+	}
+	if ents, err := os.ReadDir(n.dir); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, de := range ents {
+			if strings.HasPrefix(de.Name(), "tailscaled.log") {
+				t.Errorf("--cleanup created log file %q", de.Name())
+			}
+		}
 	}
 }
 
@@ -1242,6 +1273,84 @@ func TestNodeAddressIPFields(t *testing.T) {
 	}
 
 	d1.MustCleanShutdown(t)
+}
+
+func TestPeerProtocolStatus(t *testing.T) {
+	tstest.Parallel(t)
+	tests := []struct {
+		name         string
+		nodeCap      tailcfg.NodeCapMap
+		wantProtocol string
+	}{
+		{name: "hybrid", wantProtocol: ipnstate.ProtocolWireGuardV1TSPQHybridV1},
+		{
+			name:         "disabled",
+			nodeCap:      tailcfg.NodeCapMap{nodecap.DisableHybridHandshakes: nil},
+			wantProtocol: ipnstate.ProtocolWireGuardV1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tstest.Parallel(t)
+			env := NewTestEnv(t, ConfigureControl(func(control *testcontrol.Server) {
+				if tt.nodeCap != nil {
+					control.DefaultNodeCapabilities = &tt.nodeCap
+				}
+			}))
+			nodes := []*TestNode{NewTestNode(t, env), NewTestNode(t, env)}
+			for _, n := range nodes {
+				n.StartDaemon()
+				n.AwaitListening()
+				n.MustUp()
+				n.AwaitRunning()
+			}
+
+			// ensure that a WireGuard session is established
+			n1, n2 := nodes[0], nodes[1]
+			n2IP := n2.AwaitIP4().String()
+			if err := tstest.WaitFor(20*time.Second, func() error {
+				return n1.Tailscale("ping", "--tsmp", "-c", "1", "--timeout=5s", n2IP).Run()
+			}); err != nil {
+				t.Fatalf("ping: %v", err)
+			}
+
+			peerIDs := []tailcfg.StableNodeID{n2.MustStatus().Self.ID, n1.MustStatus().Self.ID}
+			for i, n := range nodes {
+				// Wait for the session on the IPN bus first: tailscaled updates
+				// the peer's state asynchronously, and status reads the same state.
+				if st := n.AwaitPeerWireGuardEstablished(peerIDs[i]); st.Protocol != tt.wantProtocol {
+					t.Errorf("node %d: IPN bus Protocol = %q, want %q", i, st.Protocol, tt.wantProtocol)
+				}
+
+				var ps *ipnstate.PeerStatus
+				for _, p := range n.MustStatus().Peer {
+					if p.ID == peerIDs[i] {
+						ps = p
+					}
+				}
+				if ps == nil {
+					t.Fatalf("node %d: peer not in status", i)
+				}
+				if ps.Protocol != tt.wantProtocol {
+					t.Errorf("node %d: Protocol = %q, want %q", i, ps.Protocol, tt.wantProtocol)
+				}
+				if ps.LastProtocol != tt.wantProtocol {
+					t.Errorf("node %d: LastProtocol = %q, want %q", i, ps.LastProtocol, tt.wantProtocol)
+				}
+
+				for _, verbose := range []bool{false, true} {
+					out, err := n.TailscaleForOutput("status", fmt.Sprintf("--verbose=%v", verbose)).CombinedOutput()
+					if err != nil {
+						t.Fatalf("node %d: status: %v, %s", i, err, out)
+					}
+					want := verbose && tt.wantProtocol == ipnstate.ProtocolWireGuardV1TSPQHybridV1
+					if got := strings.Contains(string(out), "hybrid-pq"); got != want {
+						t.Errorf("node %d: status --verbose=%v shows hybrid-pq = %v, want %v:\n%s", i, verbose, got, want, out)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestAddPingRequest(t *testing.T) {

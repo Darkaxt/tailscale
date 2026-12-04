@@ -139,6 +139,12 @@ type nodeBackend struct {
 	// It is mutated in place (with mu held) and must not escape the [nodeBackend].
 	nodeByStableID map[tailcfg.StableNodeID]tailcfg.NodeID
 
+	// lastProtocols is the protocol of the WireGuard session
+	// last established with each peer, by node key.
+	// Unlike the session state, an entry is kept after the session ends,
+	// until no node has the key.
+	lastProtocols map[key.NodePublic]string
+
 	// nodeByName maps MagicDNS hostnames (lowercase, no trailing dot) to
 	// node IDs. Both the FQDN and the short name (suffix stripped) are
 	// keys. It is used by the tsdial MagicDNS resolution callback.
@@ -149,7 +155,8 @@ type nodeBackend struct {
 	// (typically service VIPs pushed by control), keyed by canonicalized
 	// hostname (lowercase, no trailing dot). A name can have both an A
 	// and an AAAA record (e.g. a Service's IPv4 and IPv6 VIPs), so the
-	// value keeps all addresses in record order.
+	// value keeps all addresses in record order. Names under the
+	// MagicDNS suffix are also keyed by their short name.
 	extraDNS map[string][]netip.Addr
 
 	// userProfiles is the live set of user profiles, updated incrementally
@@ -328,6 +335,26 @@ func (nb *nodeBackend) nodeByIDLocked(id tailcfg.NodeID) (_ tailcfg.NodeView, ok
 	}
 	n, ok := nb.peers[id]
 	return n, ok
+}
+
+// SetPeerLastProtocol records the protocol of the WireGuard session
+// last established with the peer that has the given node key.
+// It does nothing if there is no such peer.
+func (nb *nodeBackend) SetPeerLastProtocol(k key.NodePublic, protocol string) {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	if _, ok := nb.nodeByKey[k]; ok {
+		mak.Set(&nb.lastProtocols, k, protocol)
+	}
+}
+
+// PeerLastProtocols returns the protocol of the WireGuard session
+// last established with each peer, by node key.
+// Peers without such a session have no entry.
+func (nb *nodeBackend) PeerLastProtocols() map[key.NodePublic]string {
+	nb.mu.Lock()
+	defer nb.mu.Unlock()
+	return maps.Clone(nb.lastProtocols)
 }
 
 func (nb *nodeBackend) PeerByStableID(id tailcfg.StableNodeID) (_ tailcfg.NodeView, ok bool) {
@@ -874,6 +901,26 @@ func (nb *nodeBackend) updateNodeByNameLocked() {
 		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
 		mak.Set(&nb.extraDNS, name, append(nb.extraDNS[name], ip))
 	}
+
+	// Also index names under the MagicDNS suffix by their short name,
+	// as addNodeNameLocked does for nodes, so userspace dials of
+	// "svc" find "svc.tail-scale.ts.net" (issue #22778). A record
+	// whose name is literally the short name wins. Device names win
+	// over both, because resolveMagicDNS checks nodeByName first.
+	// Only single-label short names are added, so "a.b.tail-scale.ts.net"
+	// doesn't shadow a real "a.b".
+	suffix := nm.MagicDNSSuffix()
+	for _, rec := range nm.DNS.ExtraRecords {
+		name := strings.ToLower(strings.TrimSuffix(rec.Name, "."))
+		addrs, ok := nb.extraDNS[name]
+		if !ok || !dnsname.HasSuffix(name, suffix) {
+			continue
+		}
+		short := dnsname.TrimSuffix(name, suffix)
+		if _, ok := nb.extraDNS[short]; !ok && !strings.Contains(short, ".") {
+			nb.extraDNS[short] = addrs
+		}
+	}
 }
 
 // NodeByName returns the node ID for a MagicDNS hostname. The input
@@ -922,6 +969,10 @@ func (nb *nodeBackend) updatePeersLocked() (res netmapResult) {
 			}
 		})
 	}
+	maps.DeleteFunc(nb.lastProtocols, func(k key.NodePublic, _ string) bool {
+		_, ok := nb.nodeByKey[k]
+		return !ok
+	})
 
 	for _, p := range nb.peers {
 		if prev, ok := prevDisco[p.Key()]; ok && nb.discoChanged(p.Key(), prev, p.DiscoKey()) {
@@ -1144,6 +1195,9 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 		res.ChangedAllowedIPs = rt.Commit().AllowedIPs
 	}()
 
+	// Keys that peers had before they were rekeyed or removed.
+	var staleKeys []key.NodePublic
+
 	for _, m := range muts {
 		switch m := m.(type) {
 		case netmap.NodeMutationUpsert:
@@ -1154,6 +1208,8 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 						res.DiscoChanged.Make()
 						res.DiscoChanged.Add(m.Node.Key())
 					}
+				} else {
+					staleKeys = append(staleKeys, old.Key())
 				}
 				if peerUsesHybridHandshakes(old) != peerUsesHybridHandshakes(m.Node) {
 					res.HandshakeTypeChanged.Make()
@@ -1203,6 +1259,7 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 				deleteIfOwned(nb.nodeByStableID, old.StableID(), nid)
 				nb.removeNodeNameLocked(old.Name(), nid)
 				delete(nb.peers, nid)
+				staleKeys = append(staleKeys, old.Key())
 				rt.RemovePeer(nid)
 				res.RemovedPeers = append(res.RemovedPeers, old.StableID())
 			}
@@ -1227,6 +1284,11 @@ func (nb *nodeBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (res netmap
 	}
 	for nid, n := range mutableNodes {
 		nb.peers[nid] = n.View()
+	}
+	for _, k := range staleKeys {
+		if _, ok := nb.nodeByKey[k]; !ok {
+			delete(nb.lastProtocols, k)
+		}
 	}
 	nb.signalKeyWaitersForTestLocked()
 	return res, true
