@@ -13,7 +13,7 @@ import (
 
 // setSocketInterfaceIndex sets the IP_BOUND_IF socket option on the given RawConn.
 // This forces the socket to use the given interface.
-func setSocketInterfaceIndex(c syscall.RawConn, ifIndex int, _ string, logf logger.Logf) error {
-	// No-op outside Darwin and Windows.
+func setSocketInterfaceIndex(syscall.RawConn, int, string, logger.Logf) error {
+	// No-op on all platforms except Darwin and Windows.
 	return nil
 }

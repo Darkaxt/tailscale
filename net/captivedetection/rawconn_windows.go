@@ -1,33 +1,28 @@
 // Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
+//go:build windows
+
 package captivedetection
 
 import (
-	"math/bits"
 	"strings"
 	"syscall"
 
-	"golang.org/x/sys/windows"
+	"tailscale.com/net/netns"
 	"tailscale.com/types/logger"
 )
 
-// IP_UNICAST_IF requires a network-byte-order index; IPV6_UNICAST_IF takes
-// host byte order. Respect the socket family used by the existing detector too.
+// setSocketInterfaceIndex binds captive-portal probe sockets to ifIndex using
+// upstream's netns helpers. TailDNS keeps the network argument so IPv6 probe
+// sockets (including the fork's captive login probes) use IPV6_UNICAST_IF
+// instead of upstream's IPv4-only binding.
 func setSocketInterfaceIndex(c syscall.RawConn, ifIndex int, network string, _ logger.Logf) error {
 	if ifIndex == 0 {
 		return nil
 	}
-	var sockErr error
-	err := c.Control(func(fd uintptr) {
-		protocol, value := windows.IPPROTO_IP, int(bits.ReverseBytes32(uint32(ifIndex)))
-		if strings.HasSuffix(network, "6") {
-			protocol, value = windows.IPPROTO_IPV6, ifIndex
-		}
-		sockErr = windows.SetsockoptInt(windows.Handle(fd), protocol, 31, value)
-	})
-	if err != nil {
-		return err
+	if strings.HasSuffix(network, "6") {
+		return netns.BindSocket6(c, uint32(ifIndex))
 	}
-	return sockErr
+	return netns.BindSocket4(c, uint32(ifIndex))
 }
