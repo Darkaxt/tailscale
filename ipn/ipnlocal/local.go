@@ -1431,7 +1431,7 @@ func (b *LocalBackend) shutdown() {
 		}
 		b.mu.Lock()
 	}
-	cc := b.cc
+	cc := b.resetControlClientLocked()
 	sshServer := b.sshServer
 	b.sshServer = nil
 	b.closePeerAPIListenersLocked()
