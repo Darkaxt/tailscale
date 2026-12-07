@@ -53,7 +53,6 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.4
 	github.com/go-json-experiment/json v0.0.0-20260820222146-c27c302e5fc3
 	github.com/go-logr/zapr v1.3.0
-	github.com/go-ole/go-ole v1.3.0
 	github.com/go4org/hashtriemap v0.0.0-20260925222741-44e5305f85d9
 	github.com/go4org/plan9netshell v0.0.0-20261130214832-f7dfc18b3ab6
 	github.com/godbus/dbus/v5 v5.2.2
@@ -105,12 +104,12 @@ require (
 	github.com/prometheus/common v0.71.0
 	github.com/prometheus/prometheus v0.314.0
 	github.com/robert-nix/ansihtml v1.0.1
-	github.com/safchain/ethtool v0.7.0
+	github.com/safchain/ethtool v0.7.1-0.20260714165709-2499f3b4389e
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/sourcegraph/go-diff v0.9.0
 	github.com/stretchr/testify v1.12.1
 	github.com/studio-b12/gowebdav v0.13.0
-	github.com/tailscale/certstore v0.1.1-0.20260409135935-3638fb84b77d
+	github.com/tailscale/certstore v0.1.1-0.20261206224942-58eb8532eef2
 	github.com/tailscale/depaware v0.0.0-20260720165112-f20f66241ec6
 	github.com/tailscale/gliderssh v0.3.4-0.20261026144310-31f7cf365d3a
 	github.com/tailscale/go-winio v0.0.0-20231025203758-c4f33415bf55
