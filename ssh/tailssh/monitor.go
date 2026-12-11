@@ -240,16 +240,9 @@ func beMonitor(args []string) error {
 // The daemon's environment never reaches a child running as the
 // connection's user.
 func spawnRPCChild(prefix, exe string, argv, env []string, attr *syscall.SysProcAttr) (*exec.Cmd, *net.UnixConn, error) {
-	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM, 0)
+	pair, err := socketpairCloseOnExec()
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: socketpair: %w", prefix, err)
-	}
-	for _, fd := range pair {
-		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
-			unix.Close(pair[0])
-			unix.Close(pair[1])
-			return nil, nil, fmt.Errorf("%s: fcntl(F_SETFD) on socketpair: %w", prefix, err)
-		}
 	}
 	childEnd := os.NewFile(uintptr(pair[1]), prefix+"-child")
 	parentConn, err := wrapUnixConn(pair[0]) // consumes the raw parent end
@@ -272,6 +265,35 @@ func spawnRPCChild(prefix, exe string, argv, env []string, attr *syscall.SysProc
 	// The child has its own dup since Start. Drop ours.
 	childEnd.Close()
 	return cmd, parentConn, nil
+}
+
+// sshHelperRuntimeEnv returns a copy of base configured for SSH
+// helper processes. It sets GOMAXPROCS=1 so each helper allocates one
+// Go P and appends disablethp=1 to GODEBUG so Go's heap opts out of
+// Linux transparent huge pages. Passing nil returns only those two
+// variables.
+func sshHelperRuntimeEnv(base []string) []string {
+	out := make([]string, 0, len(base)+2)
+	var goDebugVal string
+	hasGoDebug := false
+	for _, kv := range base {
+		switch {
+		case strings.HasPrefix(kv, "GOMAXPROCS="):
+			continue
+		case strings.HasPrefix(kv, "GODEBUG="):
+			goDebugVal = strings.TrimPrefix(kv, "GODEBUG=")
+			hasGoDebug = true
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "GOMAXPROCS=1")
+	if hasGoDebug && goDebugVal != "" {
+		out = append(out, "GODEBUG="+goDebugVal+",disablethp=1")
+	} else {
+		out = append(out, "GODEBUG=disablethp=1")
+	}
+	return out
 }
 
 // monEvent carries one inbound RPC frame from the reader goroutine to
@@ -730,15 +752,21 @@ func (m *monitor) killChild(c *monChild) {
 	}
 }
 
-// replyFD writes a reply carrying descriptors and retains them in pendingFds
-// until tailscaled acknowledges receipt. See monitor_rpc.go for the Darwin
-// socket-lifetime requirement. A write failure closes the descriptors and
-// marks the RPC channel broken.
+// replyFD writes a reply carrying descriptors. When
+// scmRightsNeedsFdAck is true, it retains the descriptors in
+// pendingFds until tailscaled acknowledges receipt. On Linux, it
+// closes the sender's copies immediately after writeFrame succeeds. A
+// write failure closes the descriptors and marks the RPC channel
+// broken.
 func (m *monitor) replyFD(f rpcFrame, fds ...int) {
 	err := m.conn.writeFrame(f, fds...)
 	if err != nil {
 		closeFds(fds)
 		m.broken = true
+		return
+	}
+	if !scmRightsNeedsFdAck {
+		closeFds(fds)
 		return
 	}
 	m.pendingFds[f.ID] = fds
