@@ -1405,20 +1405,8 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		// Omitted from the build, or disabled by
 		// Options.TestOnlyPacketListener.
 	} else if addrs, err := c.cloudInfo.GetPublicIPs(ctx); err == nil {
-		var port4, port6 uint16
-		if addr := c.pconn4.LocalAddr(); addr != nil {
-			port4 = uint16(addr.Port)
-		}
-		if addr := c.pconn6.LocalAddr(); addr != nil {
-			port6 = uint16(addr.Port)
-		}
-
-		for _, addr := range addrs {
-			if addr.Is4() && port4 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port4), tailcfg.EndpointLocal)
-			} else if addr.Is6() && port6 > 0 {
-				addAddr(netip.AddrPortFrom(addr, port6), tailcfg.EndpointLocal)
-			}
+		for _, ap := range localEndpointAddrPorts(addrs, c.pconn4.Port(), c.pconn6.Port()) {
+			addAddr(ap, tailcfg.EndpointLocal)
 		}
 	}
 
@@ -1444,7 +1432,11 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 		addAddr(ep, tailcfg.EndpointExplicitConf)
 	}
 
-	if localAddr := c.pconn4.LocalAddr(); localAddr.IP.IsUnspecified() {
+	localAddr4 := c.pconn4.LocalAddr()
+	localAddr6 := c.pconn6.LocalAddr()
+	v4Unspec := localAddr4 != nil && localAddr4.IP.IsUnspecified()
+	v6Unspec := localAddr6 != nil && localAddr6.IP.IsUnspecified()
+	if v4Unspec || v6Unspec {
 		ips, loopback, err := netmon.LocalAddresses()
 		if err != nil {
 			return nil, err
@@ -1457,13 +1449,21 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 			// offline, for example.
 			ips = loopback
 		}
-		for _, ip := range ips {
-			addAddr(netip.AddrPortFrom(ip, uint16(localAddr.Port)), tailcfg.EndpointLocal)
+		var port4, port6 uint16
+		if v4Unspec {
+			port4 = c.pconn4.Port()
 		}
-	} else {
+		if v6Unspec {
+			port6 = c.pconn6.Port()
+		}
+		for _, ap := range localEndpointAddrPorts(ips, port4, port6) {
+			addAddr(ap, tailcfg.EndpointLocal)
+		}
+	}
+	if !v4Unspec && localAddr4 != nil && c.pconn4.Port() != 0 {
 		// Our local endpoint is bound to a particular address.
 		// Do not offer addresses on other local interfaces.
-		addAddr(ipp(localAddr.String()), tailcfg.EndpointLocal)
+		addAddr(ipp(localAddr4.String()), tailcfg.EndpointLocal)
 	}
 
 	// Note: the endpoints are intentionally returned in priority order,
@@ -1480,6 +1480,23 @@ func (c *Conn) determineEndpoints(ctx context.Context) ([]tailcfg.Endpoint, erro
 	// Despite this sorting, though, clients since 0.100 haven't relied
 	// on the sorting order for any decisions.
 	return eps, nil
+}
+
+// localEndpointAddrPorts pairs each IPv4 address in ips with port4 and each
+// IPv6 address with port6. Addresses are unmapped before classifying their
+// family, and addresses whose family port is zero are omitted.
+func localEndpointAddrPorts(ips []netip.Addr, port4, port6 uint16) []netip.AddrPort {
+	aps := make([]netip.AddrPort, 0, len(ips))
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		switch {
+		case ip.Is4() && port4 != 0:
+			aps = append(aps, netip.AddrPortFrom(ip, port4))
+		case ip.Is6() && port6 != 0:
+			aps = append(aps, netip.AddrPortFrom(ip, port6))
+		}
+	}
+	return aps
 }
 
 // endpointSetsEqual reports whether x and y represent the same set of
@@ -1925,6 +1942,17 @@ func looksLikeInitiationMsg(b []byte) bool {
 		b[0] == device.MessageInitiationType
 }
 
+// looksLikeResponseMsg returns true if b looks like a WireGuard response
+// message, otherwise it returns false.
+func looksLikeResponseMsg(b []byte) bool {
+	return (len(b) == device.MessageResponseSize || len(b) == device.MessageHybridResponseSize) &&
+		b[0] == device.MessageResponseType
+}
+
+var (
+	debugDropUDPHandshake = envknob.RegisterBool("TS_DEBUG_DROP_UDP_HANDSHAKE")
+)
+
 // receiveIP is the shared bits of ReceiveIPv4 and ReceiveIPv6.
 //
 // rp.Size & rp.Offset are pre-populated by callers. receiveIP must keep them
@@ -1972,6 +2000,16 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 	default:
 		// Fall through for all other packet types as they are assumed to
 		// be potentially WireGuard.
+	}
+
+	if debugDropUDPHandshake() {
+		offset := 0
+		if isGeneveEncap {
+			offset = packet.GeneveFixedHeaderLength
+		}
+		if looksLikeInitiationMsg(b[offset:]) || looksLikeResponseMsg(b[offset:]) {
+			return false, false
+		}
 	}
 
 	if !c.havePrivateKey.Load() {
