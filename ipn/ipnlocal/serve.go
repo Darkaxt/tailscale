@@ -704,6 +704,9 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 			var err error
 			if socketPath, isUnix := strings.CutPrefix(backDst, "unix:"); isUnix {
 				backConn, err = b.dialServeUnixSocket(ctx, socketPath)
+			} else if laddr, ok := loopbackDialAddr(backDst); ok && httpCtx.Funnel == nil && !b.dialer.HasCustomSystemDialer() {
+				d := net.Dialer{LocalAddr: laddr}
+				backConn, err = d.DialContext(ctx, "tcp", backDst)
 			} else {
 				backConn, err = b.dialer.SystemDial(ctx, "tcp", backDst)
 			}
@@ -715,7 +718,22 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 				}
 				return nil
 			}
+
+			// Register the client's address so a loopback backend can WhoIs it.
+			// Funnel sources are internet addresses, so they never get an identity.
+			// RegisterConn wraps backConn so Close unregisters before closing the
+			// underlying socket (including when pipetcp.Pipe closes backConn).
+			if la, ok := backConn.LocalAddr().(*net.TCPAddr); ok && la.IP.IsLoopback() && httpCtx.Funnel == nil {
+				wrapped, err := b.sys.ProxyMapper().RegisterConn("tcp", backConn, srcAddr.Addr().Unmap())
+				if err != nil {
+					backConn.Close()
+					b.logf("localbackend: could not register TCP mapping %v: %v", netaddr.Unmap(la.AddrPort()), err)
+					return nil
+				}
+				backConn = wrapped
+			}
 			defer backConn.Close()
+
 			if sni := tcph.TerminateTLS(); sni != "" {
 				tlsConn := tls.Server(conn, b.serveTLSConfig(func(hi *tls.ClientHelloInfo) (*tls.Certificate, error) {
 					if cert, ok := b.getACMETLSALPNCert(hi); ok {
@@ -754,22 +772,45 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport 
 				conn = tlsConn
 			}
 
-			// Register the client's address so a loopback backend can WhoIs it.
-			// Funnel sources are internet addresses, so they never get an identity.
-			if la, ok := backConn.LocalAddr().(*net.TCPAddr); ok && la.IP.IsLoopback() && httpCtx.Funnel == nil {
-				backLocal := netaddr.Unmap(la.AddrPort())
-				if err := b.sys.ProxyMapper().RegisterIPPortIdentity("tcp", backLocal, srcAddr.Addr().Unmap()); err != nil {
-					b.logf("localbackend: could not register TCP mapping %v: %v", backLocal, err)
-					return nil
-				}
-				defer b.sys.ProxyMapper().UnregisterIPPortIdentity("tcp", backLocal)
-			}
-
 			return b.forwardTCPWithProxyProtocol(conn, backConn, tcph.ProxyProtocol(), srcAddr, dport, backDst)
 		}
 	}
 
 	return nil
+}
+
+// loopbackDialAddr reports whether backDst targets a loopback host and, if so,
+// returns a LocalAddr for [net.Dialer] so the OS binds an exclusive ephemeral
+// port before connect. That prevents Linux from reusing the same local port
+// across concurrent dials to different loopback destination ports, which would
+// collide in ProxyMapper.
+//
+// A port bound this way stays reserved through TIME_WAIT. That reservation is
+// correctness-relevant because it minimizes the chance that a delayed
+// [LocalBackend.WhoIs] lookup for a closed connection matches a reused port
+// from another peer. It also limits a node to about 28,000 forwarded loopback
+// connections per minute with the default Linux ephemeral port range before
+// dials fail with EADDRINUSE.
+func loopbackDialAddr(backDst string) (*net.TCPAddr, bool) {
+	host, _, err := net.SplitHostPort(backDst)
+	if err != nil {
+		return nil, false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsLoopback() {
+			return net.TCPAddrFromAddrPort(netip.AddrPortFrom(ip, 0)), true
+		}
+		return nil, false
+	}
+	switch strings.TrimSuffix(strings.ToLower(host), ".") {
+	case "localhost", "localhost6", "ip6-localhost", "ip6-loopback":
+		// Wildcard *net.TCPAddr{Port: 0} keeps both IPv4 and IPv6
+		// candidates during resolution while still forcing bind(0)
+		// before connect().
+		return &net.TCPAddr{}, true
+	}
+	return nil, false
 }
 
 // forwardTCPWithProxyProtocol forwards TCP traffic between conn and backConn,
@@ -1172,8 +1213,13 @@ func isGRPCContentType(contentType string) bool {
 
 func addProxyForwardedHeaders(r *httputil.ProxyRequest) {
 	r.Out.Header.Set("X-Forwarded-Host", r.In.Host)
+	// Set X-Forwarded-Proto unconditionally: the outbound request starts as a
+	// copy of the inbound one, so leaving it alone for plaintext requests would
+	// pass a client-supplied value through to the backend.
 	if r.In.TLS != nil {
 		r.Out.Header.Set("X-Forwarded-Proto", "https")
+	} else {
+		r.Out.Header.Set("X-Forwarded-Proto", "http")
 	}
 	if c, ok := serveHTTPContextKey.ValueOk(r.Out.Context()); ok {
 		r.Out.Header.Set("X-Forwarded-For", c.SrcAddr.Addr().String())
