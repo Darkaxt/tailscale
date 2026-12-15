@@ -323,7 +323,10 @@ func changeAffectsConn(delta *netmon.ChangeDelta, conn net.Conn) bool {
 	if la == nil || ra == nil {
 		return false // not TCP
 	}
-	lip, rip := la.AddrPort().Addr(), ra.AddrPort().Addr()
+	lip, rip := la.AddrPort().Addr().Unmap(), ra.AddrPort().Addr().Unmap()
+	if lip.IsLoopback() && rip.IsLoopback() {
+		return false
+	}
 
 	if delta.IsInitialState {
 		return false
@@ -558,6 +561,14 @@ func (d *Dialer) SetSystemDialer(fn netx.DialFunc) {
 func (d *Dialer) SetSystemDialerForTest(fn netx.DialFunc) {
 	testenv.AssertInTest()
 	d.sysDial = fn
+}
+
+// HasCustomSystemDialer reports whether an alternate system dialer was
+// installed via [Dialer.SetSystemDialer].
+func (d *Dialer) HasCustomSystemDialer() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.sysDial != nil
 }
 
 // SystemDial connects to the provided network address without going over

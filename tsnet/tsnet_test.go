@@ -1634,13 +1634,20 @@ func TestListenService(t *testing.T) {
 		for i := range numberServices {
 			msg := []byte("hello, " + fqdns[i])
 
-			conn := must.Get(serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port)))
+			conn, err := serviceClient.Dial(t.Context(), "tcp", fqdns[i]+":"+strconv.Itoa(port))
+			if err != nil {
+				t.Fatalf("dial %s: %v", fqdns[i], err)
+			}
 			defer conn.Close()
-			must.Get(conn.Write(msg))
+			if _, err := conn.Write(msg); err != nil {
+				t.Fatalf("write %s: %v", fqdns[i], err)
+			}
 			buf := make([]byte, len(msg))
-			n := must.Get(conn.Read(buf))
-			if !bytes.Equal(buf[:n], msg) {
-				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf[:n], msg)
+			if _, err := io.ReadFull(conn, buf); err != nil {
+				t.Fatalf("read %s: %v", fqdns[i], err)
+			}
+			if !bytes.Equal(buf, msg) {
+				t.Fatalf("did not receive expected message:\n\tgot: %s\n\twant: %s\n", buf, msg)
 			}
 		}
 
@@ -1810,6 +1817,21 @@ func TestListenServiceClose(t *testing.T) {
 
 			tt.run(t, serviceHost)
 		})
+	}
+}
+
+func TestGetTCPHandlerForFunnelFlowIgnoresSourceFamily(t *testing.T) {
+	ln := &listener{}
+	s := &Server{listeners: map[listenKey]*listener{
+		{network: "tcp", port: 443, funnel: true}: ln,
+	}}
+	for _, src := range []string{"203.0.113.7:1234", "[2001:db8::1]:1234"} {
+		if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort(src), 443); h == nil {
+			t.Fatalf("no Funnel handler for source %s", src)
+		}
+	}
+	if h := s.getTCPHandlerForFunnelFlow(netip.MustParseAddrPort("203.0.113.7:1234"), 8443); h != nil {
+		t.Fatal("unexpected Funnel handler for unregistered port")
 	}
 }
 
