@@ -1818,14 +1818,24 @@ func (c *Conn) sendAddr(addr netip.AddrPort, pubKey key.NodePublic, b []byte, is
 			return true, nil
 		default:
 			select {
-			case <-ch:
+			case headDroppedPkt := <-ch:
 				metricSendDERPDropped.Add(1)
+				if headDroppedPkt.isDisco {
+					metricSendDERPDroppedDisco.Add(1)
+				} else if looksLikeHandshakeMsg(headDroppedPkt.b) {
+					metricSendDERPDroppedWGHandshake.Add(1)
+				}
 			default:
 			}
 		}
 	}
 	// gave up after 3 write attempts
 	metricSendDERPErrorQueue.Add(1)
+	if isDisco {
+		metricSendDERPErrorQueueDisco.Add(1)
+	} else if looksLikeHandshakeMsg(pkt) {
+		metricSendDERPErrorQueueWGHandshake.Add(1)
+	}
 	// Too many writes queued. Drop packet.
 	return false, errDropDerpPacket
 }
@@ -1936,6 +1946,12 @@ func (c *Conn) mkReceiveFunc(cfg udpReceiveConfig) conn.ReceiveFunc {
 	}
 }
 
+// looksLikeHandshakeMsg returns true if b looks like a WireGuard initiation
+// or response message, otherwise it returns false.
+func looksLikeHandshakeMsg(b []byte) bool {
+	return looksLikeInitiationMsg(b) || looksLikeResponseMsg(b)
+}
+
 // looksLikeInitiationMsg returns true if b looks like a WireGuard initiation
 // message, otherwise it returns false.
 func looksLikeInitiationMsg(b []byte) bool {
@@ -2008,7 +2024,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
 		if isGeneveEncap {
 			offset = packet.GeneveFixedHeaderLength
 		}
-		if looksLikeInitiationMsg(b[offset:]) || looksLikeResponseMsg(b[offset:]) {
+		if looksLikeHandshakeMsg(b[offset:]) {
 			return false, false
 		}
 	}
@@ -2701,10 +2717,8 @@ func (c *Conn) unambiguousNodeKeyOfPingLocked(dm *disco.Ping, dk key.DiscoPublic
 	c.peerMap.nodesMu.RLock()
 	defer c.peerMap.nodesMu.RUnlock()
 
-	if set := c.peerMap.nodesOfDisco[dk]; len(set) == 1 {
-		for nk = range set {
-			return nk, true
-		}
+	if nk, ok := c.peerMap.nodesOfDisco[dk].SoleElement(); ok {
+		return nk, true
 	}
 
 	return nk, false
@@ -3456,8 +3470,6 @@ func (c *Conn) upsertPeerLocked(n tailcfg.NodeView, flags debugFlags, entriesPer
 		nodeID:            n.ID(),
 		publicKey:         n.Key(),
 		publicKeyHex:      n.Key().UntypedHexString(),
-		sentPing:          map[stun.TxID]sentPing{},
-		endpointState:     map[netip.AddrPort]*endpointState{},
 		heartbeatDisabled: flags.heartbeatDisabled,
 		isWireguardOnly:   n.IsWireGuardOnly(),
 	}
@@ -4549,14 +4561,18 @@ var (
 	metricUpdateEndpoints = clientmetric.NewCounter("magicsock_update_endpoints")
 
 	// Sends (data or disco)
-	metricSendDERPQueued      = clientmetric.NewCounter("magicsock_send_derp_queued")
-	metricSendDERPErrorChan   = clientmetric.NewCounter("magicsock_send_derp_error_chan")
-	metricSendDERPErrorClosed = clientmetric.NewCounter("magicsock_send_derp_error_closed")
-	metricSendDERPErrorQueue  = clientmetric.NewCounter("magicsock_send_derp_error_queue")
-	metricSendDERPDropped     = clientmetric.NewCounter("magicsock_send_derp_dropped")
-	metricSendUDPError        = clientmetric.NewCounter("magicsock_send_udp_error")
-	metricSendPeerRelayError  = clientmetric.NewCounter("magicsock_send_peer_relay_error")
-	metricSendDERPError       = clientmetric.NewCounter("magicsock_send_derp_error")
+	metricSendDERPQueued                = clientmetric.NewCounter("magicsock_send_derp_queued")
+	metricSendDERPErrorChan             = clientmetric.NewCounter("magicsock_send_derp_error_chan")
+	metricSendDERPErrorClosed           = clientmetric.NewCounter("magicsock_send_derp_error_closed")
+	metricSendDERPErrorQueue            = clientmetric.NewCounter("magicsock_send_derp_error_queue")
+	metricSendDERPErrorQueueDisco       = clientmetric.NewCounter("magicsock_send_derp_error_queue_disco")
+	metricSendDERPErrorQueueWGHandshake = clientmetric.NewCounter("magicsock_send_derp_error_queue_wg_handshake")
+	metricSendDERPDropped               = clientmetric.NewCounter("magicsock_send_derp_dropped")
+	metricSendDERPDroppedDisco          = clientmetric.NewCounter("magicsock_send_derp_dropped_disco")
+	metricSendDERPDroppedWGHandshake    = clientmetric.NewCounter("magicsock_send_derp_dropped_wg_handshake")
+	metricSendUDPError                  = clientmetric.NewCounter("magicsock_send_udp_error")
+	metricSendPeerRelayError            = clientmetric.NewCounter("magicsock_send_peer_relay_error")
+	metricSendDERPError                 = clientmetric.NewCounter("magicsock_send_derp_error")
 
 	// Total UDP read errors.
 	metricRecvUDPError = clientmetric.NewCounter("magicsock_recv_udp_error")
