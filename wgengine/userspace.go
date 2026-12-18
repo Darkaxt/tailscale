@@ -723,12 +723,16 @@ func (e *userspaceEngine) SyncDevicePeer(k key.NodePublic) {
 	// The peer set may be about to change; drop the wgLogger's cached
 	// peer-string rewrites so the next log line re-resolves them.
 	e.wgLogger.Invalidate()
-	conf, ok := (*fn)(k)
-	if !ok {
-		e.wgdev.RemovePeer(k.Raw32())
-		return
-	}
-	if peer, ok := e.wgdev.LookupActivePeer(k.Raw32()); ok {
+	pk := k.Raw32() // The wireguard-go API requires the raw key.
+	// Inactive peers have no device state to synchronize. Resolving their
+	// config builds temporary route maps and allowed-IP slices for nothing.
+	// Lazy creation uses the live callback installed by SetPeerConfigFunc.
+	if peer, ok := e.wgdev.LookupActivePeer(pk); ok {
+		conf, ok := (*fn)(k)
+		if !ok {
+			e.wgdev.RemovePeer(pk)
+			return
+		}
 		peer.SetPresharedKey(conf.PresharedKey)
 		peer.SetAllowedIPs(conf.AllowedIPs)
 		peer.SetHybridHandshake(conf.Hybrid)
@@ -1214,6 +1218,13 @@ func (e *userspaceEngine) linkChange(delta *netmon.ChangeDelta) {
 					e.logf("wgengine: set DNS config again after major link change")
 				}
 			}
+		case "windows":
+			// Recompile DNS config so split-DNS routes that snapshot the host's
+			// underlying resolvers (such as ts.net.) pick up the new network's
+			// nameservers without rewriting unchanged NRPT rules.
+			if err := e.dns.RecompileDNSConfig(); err != nil && !errors.Is(err, dns.ErrNoDNSConfig) {
+				e.logf("wgengine: error recompiling DNS config after major link change: %v", err)
+			}
 		}
 	}
 
@@ -1269,11 +1280,11 @@ func (e *userspaceEngine) UpdateStatus(sb *ipnstate.StatusBuilder) {
 	}
 	if sb.WantPeers {
 		for _, ps := range st.Peers {
-			sb.AddPeer(ps.NodeKey, &ipnstate.PeerStatus{
-				RxBytes:       int64(ps.RxBytes),
-				TxBytes:       int64(ps.TxBytes),
-				LastHandshake: ps.LastHandshake,
-				InEngine:      true,
+			sb.MutatePeerStatus(ps.NodeKey, func(p *ipnstate.PeerStatus) {
+				p.RxBytes = int64(ps.RxBytes)
+				p.TxBytes = int64(ps.TxBytes)
+				p.LastHandshake = ps.LastHandshake
+				p.InEngine = true
 			})
 		}
 	}
