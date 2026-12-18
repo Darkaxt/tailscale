@@ -163,6 +163,27 @@ const (
 	kindExtra
 )
 
+// prefixContributors is the set of peers contributing a prefix.
+// A sole contributor is stored in id and kind. Two or more are stored in many,
+// and id and kind are unused. The zero value is an empty set.
+type prefixContributors struct {
+	id   tailcfg.NodeID
+	kind contribKind
+	many map[tailcfg.NodeID]contribKind
+}
+
+func (c prefixContributors) all(yield func(tailcfg.NodeID, contribKind) bool) {
+	if c.many == nil && c.kind != 0 {
+		yield(c.id, c.kind)
+		return
+	}
+	for id, kind := range c.many {
+		if !yield(id, kind) {
+			return
+		}
+	}
+}
+
 // scoreKey identifies a per-(node, prefix) score.
 type scoreKey struct {
 	id  tailcfg.NodeID
@@ -197,7 +218,7 @@ type RouteManager struct {
 
 	peers    map[tailcfg.NodeID]peerView
 	routes   map[tailcfg.NodeID]*PeerRoute
-	byPrefix map[netip.Prefix]map[tailcfg.NodeID]contribKind
+	byPrefix map[netip.Prefix]prefixContributors
 	scores   map[scoreKey]int
 	extras   map[tailcfg.NodeID][]netip.Prefix
 	prefs    Prefs
@@ -224,7 +245,7 @@ func New(logf logger.Logf) *RouteManager {
 		logf:      logf,
 		peers:     make(map[tailcfg.NodeID]peerView),
 		routes:    make(map[tailcfg.NodeID]*PeerRoute),
-		byPrefix:  make(map[netip.Prefix]map[tailcfg.NodeID]contribKind),
+		byPrefix:  make(map[netip.Prefix]prefixContributors),
 		scores:    make(map[scoreKey]int),
 		cgnatPfxs: make(set.Set[netip.Prefix]),
 		ulaPfxs:   make(set.Set[netip.Prefix]),
@@ -384,6 +405,14 @@ func (m *Mutation) checkOpen() {
 	}
 }
 
+// Reserve ensures room for n additional operations without repeated growth of
+// the staging buffer. It does not stage operations or change their ordering.
+// Callers processing a full map can reserve the known batch size up front.
+func (m *Mutation) Reserve(n int) {
+	m.checkOpen()
+	m.ops = slices.Grow(m.ops, n)
+}
+
 // UpsertPeer stages an add or update of a peer. The peer's prefixes
 // come solely from n.AllowedIPs: entries that are single Tailscale
 // IPs (the peer's own addresses, or VIP service addresses it hosts)
@@ -527,6 +556,7 @@ func (m *Mutation) Commit() Result {
 	var res Result
 	dirty := make(set.Set[netip.Prefix])
 	fullRebuild := false
+	startedWithoutPeers := len(rm.peers) == 0
 
 	// before records each affected peer's key and allowed prefixes
 	// as of the start of the commit, so Result.AllowedIPs can be
@@ -552,18 +582,9 @@ func (m *Mutation) Commit() Result {
 		}
 		mak.Set(&before, id, pb)
 	}
-	// TODO(bradfitz): snapshotting all peers on any prefs or tailnet
-	// config change is a temporary lazy hack that makes those commits
-	// O(all peers). Each such change only affects a knowable subset:
-	// an exit node change affects only the old and new exit node, and
-	// a RouteAll change affects only the peers currently contributing
-	// non-self routes, which we could track incrementally. We
-	// shouldn't need O(all peers) work here except once at startup.
-	snapshotAll := func() {
-		for id := range rm.peers {
-			snapshot(id)
-		}
-	}
+	// Preference and config changes rebuild routing tables. Snapshot peers
+	// whose allowed source prefixes may change.
+	// OS-only settings (OneCGNAT and ExitNodeSelected) need no peer snapshots.
 
 	for _, op := range m.ops {
 		switch op.kind {
@@ -578,14 +599,22 @@ func (m *Mutation) Commit() Result {
 			}
 		case opPrefs:
 			if rm.prefs != op.prefs {
-				snapshotAll()
+				for id, p := range rm.peers {
+					if peerPrefsMayChangeAllowedIPs(p, rm.prefs, op.prefs) {
+						snapshot(id)
+					}
+				}
 				rm.prefs = op.prefs
 				res.PrefsChanged = true
 				fullRebuild = true
 			}
 		case opConfig:
 			if rm.cfg != op.cfg {
-				snapshotAll()
+				for id, p := range rm.peers {
+					if peerConfigMayChangeAllowedIPs(p, rm.cfg, op.cfg) {
+						snapshot(id)
+					}
+				}
 				rm.cfg = op.cfg
 				res.TailnetCfgChanged = true
 				fullRebuild = true
@@ -617,7 +646,12 @@ func (m *Mutation) Commit() Result {
 		}
 	}
 
-	if fullRebuild {
+	// When populating an empty manager, build private tables in place and
+	// publish once. Persistent insertion per prefix repeatedly copies tree
+	// paths whose intermediate versions are never published, causing large
+	// temporary allocations on initial full maps. Updates to populated
+	// managers keep the incremental path and its snapshot isolation.
+	if fullRebuild || (startedWithoutPeers && len(dirty) > 0) {
 		rm.rebuildAll(&res)
 	} else if len(dirty) > 0 {
 		rm.applyDirty(dirty, &res)
@@ -648,6 +682,27 @@ func (m *Mutation) Commit() Result {
 		}
 	}
 	return res
+}
+
+// These predicates are conservative: they may snapshot a peer whose final
+// prefixes do not change, but must include every peer affected by eligible.
+// Keep them in sync with Prefs, TailnetConfig, and eligible.
+func peerPrefsMayChangeAllowedIPs(p peerView, before, after Prefs) bool {
+	if before.ExitNodeID != after.ExitNodeID && (p.ID == before.ExitNodeID || p.ID == after.ExitNodeID) {
+		return true
+	}
+	return before.RouteAll != after.RouteAll && len(p.Routes) != 0
+}
+
+func peerConfigMayChangeAllowedIPs(p peerView, before, after TailnetConfig) bool {
+	if before.DisableIPv4 != after.DisableIPv4 {
+		for _, pfx := range p.SelfAddrs {
+			if pfx.Addr().Unmap().Is4() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // normalizePrefix unmaps a 4-in-6 prefix address and masks off any
@@ -803,19 +858,37 @@ func (rm *RouteManager) applyRemove(id tailcfg.NodeID, dirty set.Set[netip.Prefi
 }
 
 func (rm *RouteManager) addContrib(id tailcfg.NodeID, pfx netip.Prefix, kind contribKind) {
-	nodes := rm.byPrefix[pfx]
-	if nodes == nil {
-		nodes = make(map[tailcfg.NodeID]contribKind)
-		rm.byPrefix[pfx] = nodes
+	c, exists := rm.byPrefix[pfx]
+	if !exists {
+		rm.byPrefix[pfx] = prefixContributors{id: id, kind: kind}
+	} else if c.many != nil {
+		c.many[id] = kind
+	} else if c.id == id {
+		c.kind = kind
+		rm.byPrefix[pfx] = c
+	} else {
+		rm.byPrefix[pfx] = prefixContributors{many: map[tailcfg.NodeID]contribKind{
+			c.id: c.kind, id: kind,
+		}}
 	}
-	nodes[id] = kind
 }
 
 func (rm *RouteManager) dropContrib(id tailcfg.NodeID, pfx netip.Prefix) {
-	nodes := rm.byPrefix[pfx]
-	delete(nodes, id)
-	if len(nodes) == 0 {
-		delete(rm.byPrefix, pfx)
+	c, exists := rm.byPrefix[pfx]
+	if !exists {
+		return
+	}
+	if c.many == nil {
+		if c.id == id {
+			delete(rm.byPrefix, pfx)
+		}
+		return
+	}
+	delete(c.many, id)
+	if len(c.many) == 1 {
+		for remaining, kind := range c.many {
+			rm.byPrefix[pfx] = prefixContributors{id: remaining, kind: kind}
+		}
 	}
 }
 
@@ -846,7 +919,7 @@ func (rm *RouteManager) eligible(id tailcfg.NodeID, pfx netip.Prefix, kind contr
 func (rm *RouteManager) desiredFor(pfx netip.Prefix) (out *PeerRoute, os bool) {
 	var bestID tailcfg.NodeID
 	var bestScore int
-	for id, kind := range rm.byPrefix[pfx] {
+	for id, kind := range rm.byPrefix[pfx].all {
 		if !rm.eligible(id, pfx, kind) {
 			continue
 		}

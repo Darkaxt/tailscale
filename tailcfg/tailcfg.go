@@ -203,7 +203,8 @@ type CapabilityVersion int
 //   - 151: 2026-11-13: Client understands [nodecap.LogUploadAuth] for authenticated log uploads
 //   - 152: 2026-11-17: Client supports hybrid post-quantum handshakes
 //   - 153: 2026-12-02: conn25 connector enforces the proto/port ranges in [peercap.Conn25Prefix] grant values
-const CurrentCapabilityVersion CapabilityVersion = 153
+//   - 154: 2026-12-15: tsdns falls back to the host OS DNS resolver for unrouted non-local queries (e.g. non-local *.ts.net)
+const CurrentCapabilityVersion CapabilityVersion = 154
 
 // ID is an integer ID for a user, node, or login allocated by the
 // control plane.
@@ -1393,6 +1394,20 @@ type RegisterRequest struct {
 	// but still permit logging in to other networks.
 	// If empty, no recommendation is offered to the server and the login page should show all options.
 	Tailnet string `json:",omitempty"`
+
+	// MachineKeySet optionally advertises additional public keys held by
+	// this machine, keyed by key type, for the control plane to bind to
+	// the machine key that this request arrived over. The exact set of
+	// key types may change over time.
+	//
+	// Each value is the standard padded base64 encoding of the public
+	// key's canonical bytes, as documented on the corresponding
+	// [key.Type] constant (for example, [key.TypeP521] and
+	// [key.TypeMLKEM1024]). Servers written in Go may decode it into a
+	// map[key.Type][]byte.
+	//
+	// Servers that don't know about this field ignore it.
+	MachineKeySet map[key.Type]string `json:",omitempty"`
 }
 
 // RegisterResponse is returned by the server in response to a RegisterRequest.
