@@ -50,6 +50,7 @@ import (
 	"tailscale.com/ipn/ipnauth"
 	"tailscale.com/ipn/ipnlocal/netmapcache"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/ipn/store"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netcheck"
 	"tailscale.com/net/netmon"
@@ -1693,7 +1694,7 @@ func TestFullNetmapNotifyCombined(t *testing.T) {
 		name: "self, peers, prefs and suggestion in one notification",
 		cond: func(_ testing.TB, _ ipnauth.Actor, n *ipn.Notify) bool {
 			hasSelf := n.SelfChange != nil && n.SelfChange.StableID == selfNode.StableID()
-			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == exitNode1.ID() })
+			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == exitNode1.ID() })
 			hasPrefs := n.Prefs != nil && n.Prefs.Valid() && n.Prefs.ExitNodeID() == exitNode1.StableID()
 			hasSuggestion := n.SuggestedExitNode != nil && *n.SuggestedExitNode == exitNode1.StableID()
 			return hasSelf && hasPeer && hasPrefs && hasSuggestion
@@ -2491,7 +2492,7 @@ func TestNotifyForSessionPeerVisibility(t *testing.T) {
 	addedPeer := &tailcfg.Node{ID: 30, Key: makeNodeKeyFromID(30)}
 	online := true
 	notify := ipn.Notify{
-		PeersChanged:     []*tailcfg.Node{addedPeer},
+		PeersChanged:     []tailcfg.NodeView{addedPeer.View()},
 		PeersRemoved:     []tailcfg.NodeID{99},
 		PeerChangedPatch: []*tailcfg.PeerChange{{NodeID: 10, Online: &online}},
 	}
@@ -2528,7 +2529,7 @@ func TestNotifyForSessionPeerVisibility(t *testing.T) {
 		// a promoted full-Node entry for the patched peer (10).
 		ids := make(map[tailcfg.NodeID]bool, len(n.PeersChanged))
 		for _, p := range n.PeersChanged {
-			ids[p.ID] = true
+			ids[p.ID()] = true
 		}
 		if !ids[30] {
 			t.Errorf("PeersChanged missing added peer 30; got %+v", n.PeersChanged)
@@ -2543,7 +2544,7 @@ func TestNotifyForSessionPeerVisibility(t *testing.T) {
 		if len(n.PeerChangedPatch) != 1 || n.PeerChangedPatch[0].NodeID != 10 {
 			t.Errorf("PeerChangedPatch = %v; want [{NodeID:10,...}]", n.PeerChangedPatch)
 		}
-		if len(n.PeersChanged) != 1 || n.PeersChanged[0].ID != 30 {
+		if len(n.PeersChanged) != 1 || n.PeersChanged[0].ID() != 30 {
 			t.Errorf("PeersChanged = %v; want [{ID:30}]", n.PeersChanged)
 		}
 		if len(n.PeersRemoved) != 1 || n.PeersRemoved[0] != 99 {
@@ -2947,7 +2948,7 @@ func TestSetControlClientStatusSendsFullNetmapAsPeerChanges(t *testing.T) {
 				t.Errorf("UserProfiles len = %d; want %d", got, want)
 				return false
 			}
-			gotPeers := set.Of(n.PeersChanged[0].ID, n.PeersChanged[1].ID)
+			gotPeers := set.Of(n.PeersChanged[0].ID(), n.PeersChanged[1].ID())
 			wantPeers := set.Of(tailcfg.NodeID(10), tailcfg.NodeID(20))
 			if !gotPeers.Equal(wantPeers) {
 				t.Errorf("PeersChanged IDs = %v; want %v", gotPeers, wantPeers)
@@ -3012,7 +3013,7 @@ func TestExitNodeIPResolvedOnDeltaUpsert(t *testing.T) {
 	nw.watch(ipn.NotifyPeerChanges|ipn.NotifyNoNetMap, []wantedNotification{{
 		name: "exit node peer change with prefs selecting it",
 		cond: func(_ testing.TB, _ ipnauth.Actor, n *ipn.Notify) bool {
-			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == exitNode.ID() })
+			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == exitNode.ID() })
 			hasPrefs := n.Prefs != nil && n.Prefs.Valid() && n.Prefs.ExitNodeID() == exitNode.StableID()
 			return hasPeer && hasPrefs
 		},
@@ -3071,7 +3072,7 @@ func TestAutoExitNodeResolvedOnDeltaUpsert(t *testing.T) {
 	nw.watch(ipn.NotifyPeerChanges|ipn.NotifyNoNetMap, []wantedNotification{{
 		name: "exit node peer change with prefs and suggestion",
 		cond: func(_ testing.TB, _ ipnauth.Actor, n *ipn.Notify) bool {
-			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == exitNode.ID() })
+			hasPeer := slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == exitNode.ID() })
 			hasPrefs := n.Prefs != nil && n.Prefs.Valid() && n.Prefs.ExitNodeID() == exitNode.StableID()
 			hasSuggestion := n.SuggestedExitNode != nil && *n.SuggestedExitNode == exitNode.StableID()
 			return hasPeer && hasPrefs && hasSuggestion
@@ -3308,7 +3309,7 @@ func TestFullNetmapPeerDroppedThenRestored(t *testing.T) {
 			if len(n.PeersRemoved) != 0 {
 				t.Errorf("PeersRemoved = %v; want none", n.PeersRemoved)
 			}
-			if !slices.ContainsFunc(n.PeersChanged, func(p *tailcfg.Node) bool { return p.ID == 20 }) {
+			if !slices.ContainsFunc(n.PeersChanged, func(p tailcfg.NodeView) bool { return p.ID() == 20 }) {
 				t.Errorf("PeersChanged lacks peer 20")
 			}
 			return true
@@ -10288,14 +10289,14 @@ func TestHiddenNetworkDevicesIncrementalPeerUpdates(t *testing.T) {
 	})
 
 	lb.SendNotify(ipn.Notify{
-		PeersChanged: []*tailcfg.Node{
-			{ID: 20, StableID: "peer-20", User: 2},
+		PeersChanged: []tailcfg.NodeView{
+			(&tailcfg.Node{ID: 20, StableID: "peer-20", User: 2}).View(),
 		},
 	})
 
 	lb.SendNotify(ipn.Notify{
-		PeersChanged: []*tailcfg.Node{
-			{ID: 20, StableID: "peer-20", User: 1},
+		PeersChanged: []tailcfg.NodeView{
+			(&tailcfg.Node{ID: 20, StableID: "peer-20", User: 1}).View(),
 		},
 	})
 
@@ -11249,6 +11250,99 @@ func TestMachineKeySetWriteFailure(t *testing.T) {
 	}
 }
 
+// shutdownHookControl is a [mockControl] that runs onShutdown before shutting down.
+type shutdownHookControl struct {
+	*mockControl
+	onShutdown func()
+}
+
+func (cc *shutdownHookControl) Shutdown() {
+	cc.onShutdown()
+	cc.mockControl.Shutdown()
+}
+
+// TestResetAuthWaitsForControlClientShutdown verifies that ResetAuth waits for
+// the old control client to shut down before generating a new machine key, so
+// an in-flight login on the old client can't see a key set that doesn't match
+// its machine key.
+func TestResetAuthWaitsForControlClientShutdown(t *testing.T) {
+	type keys struct {
+		mk key.MachinePublic
+		ks map[key.Type]string
+	}
+	var (
+		mu           sync.Mutex
+		ccs          []controlclient.Options
+		shutdownDone bool
+		shutdownKeys keys
+	)
+	b := newLocalBackendWithTestControl(t, false, func(tb testing.TB, opts controlclient.Options) controlclient.Client {
+		mu.Lock()
+		first := len(ccs) == 0
+		ccs = append(ccs, opts)
+		mu.Unlock()
+		cc := &shutdownHookControl{mockControl: newClient(tb, opts), onShutdown: func() {}}
+		if first {
+			cc.onShutdown = func() {
+				// Simulate an in-flight login on the old client
+				// reading its keys while it is shutting down.
+				mk, err := opts.GetMachinePrivateKey()
+				if err != nil {
+					tb.Errorf("GetMachinePrivateKey during Shutdown: %v", err)
+				}
+				k := keys{mk.Public(), opts.GetMachineKeySet().Public()}
+				mu.Lock()
+				defer mu.Unlock()
+				shutdownKeys = k
+				shutdownDone = true
+			}
+		}
+		return cc
+	})
+	if err := b.Start(ipn.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	oldOpts := ccs[0]
+	mu.Unlock()
+	mk1, err := oldOpts.GetMachinePrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := keys{mk1.Public(), oldOpts.GetMachineKeySet().Public()}
+	if len(want.ks) == 0 {
+		t.Fatal("empty machine key set before ResetAuth")
+	}
+
+	if err := b.ResetAuth(); err != nil {
+		t.Fatalf("ResetAuth: %v", err)
+	}
+
+	mu.Lock()
+	done, got := shutdownDone, shutdownKeys
+	numCC := len(ccs)
+	mu.Unlock()
+	if !done {
+		t.Fatal("ResetAuth returned before old control client shut down")
+	}
+	if got.mk != want.mk {
+		t.Errorf("old control client saw machine key %v during Shutdown; want %v", got.mk, want.mk)
+	}
+	if !maps.Equal(got.ks, want.ks) {
+		t.Errorf("old control client saw a different machine key set during Shutdown (%d keys; want %d)", len(got.ks), len(want.ks))
+	}
+	if numCC < 2 {
+		t.Fatalf("got %d control clients; want a new one after ResetAuth", numCC)
+	}
+
+	b.mu.Lock()
+	mk2 := b.machinePrivKey
+	b.mu.Unlock()
+	if mk2.Equal(mk1) {
+		t.Error("machine key not regenerated after ResetAuth")
+	}
+}
+
 func TestEnginePeerForIPAdjustsForPrefs(t *testing.T) {
 	// Build a netmap with:
 	//   - self node at 100.64.0.1
@@ -11700,5 +11794,46 @@ func TestEnableSSHRequiresAdminOnWindows(t *testing.T) {
 				t.Errorf("err = %v; want error: %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestFileStoreMachineKeySetWriteFailure(t *testing.T) {
+	subDir := filepath.Join(t.TempDir(), "sub")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := store.NewFileStore(t.Logf, filepath.Join(subDir, "state.conf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyText, err := key.NewMachine().MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteState(ipn.MachineKeyStateKey, keyText); err != nil {
+		t.Fatal(err)
+	}
+
+	// Make subsequent FileStore writes fail, then call initMachineKeyLocked
+	// twice (as startLocked followed by controlclient's first login do) to
+	// verify the failed write did not poison FileStore's in-memory cache.
+	if err := os.RemoveAll(subDir); err != nil {
+		t.Fatal(err)
+	}
+
+	sys := tsd.NewSystemWithBus(eventbustest.NewBus(t))
+	sys.Set(fs)
+	b := newTestLocalBackendWithSys(t, sys)
+	for i := range 2 {
+		b.mu.Lock()
+		err := b.initMachineKeyLocked()
+		got := b.machineKeySet.Public()
+		b.mu.Unlock()
+		if err != nil {
+			t.Fatalf("initMachineKeyLocked #%d: %v", i+1, err)
+		}
+		if got != nil {
+			t.Fatalf("initMachineKeyLocked #%d advertised unpersisted keys: %v", i+1, slices.Sorted(maps.Keys(got)))
+		}
 	}
 }

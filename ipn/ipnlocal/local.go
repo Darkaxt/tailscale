@@ -2322,10 +2322,9 @@ func (b *LocalBackend) setControlClientStatusNetmapLocked(c controlclient.Client
 		}
 		if b.hasPeerChangeWatcherLocked() {
 			notify.UserProfiles = st.NetMap.UserProfiles
-			notify.PeersChanged = make([]*tailcfg.Node, 0, len(st.NetMap.Peers))
+			notify.PeersChanged = slices.Clone(st.NetMap.Peers)
 			cur := make(set.Set[tailcfg.NodeID], len(st.NetMap.Peers))
 			for _, p := range st.NetMap.Peers {
-				notify.PeersChanged = append(notify.PeersChanged, p.AsStruct())
 				cur.Add(p.ID())
 			}
 			// Watchers upsert PeersChanged, so a peer absent from a full
@@ -2876,7 +2875,7 @@ func (b *LocalBackend) UpdateNetmapDelta(muts []netmap.NodeMutation) (handled bo
 		for _, m := range muts {
 			switch m := m.(type) {
 			case netmap.NodeMutationUpsert:
-				notify.PeersChanged = append(notify.PeersChanged, m.Node.AsStruct())
+				notify.PeersChanged = append(notify.PeersChanged, m.Node)
 			case netmap.NodeMutationRemove:
 				notify.PeersRemoved = append(notify.PeersRemoved, m.NodeIDBeingMutated())
 			}
@@ -3854,6 +3853,8 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 		return
 	}
 
+	defer b.notifyPacketFilterChangeLocked()
+
 	if !haveNetmap {
 		b.logf("[v1] netmap packet filter: (not ready yet)")
 		noneFilter := filter.NewAllowNone(b.logf, logNets)
@@ -3880,6 +3881,17 @@ func (b *LocalBackend) updateFilterLocked(prefs ipn.PrefsView) {
 
 	if b.sshServer != nil {
 		b.goTracker.Go(b.sshServer.OnPolicyChange)
+	}
+}
+
+// notifyPacketFilterChangeLocked informs extensions holding filter-derived state,
+// like [ipnext.NodeBackend.PeerCaps], that it is now out of date. Called synchronously so that
+// a callback observes the filter changes in the order they were installed.
+//
+// b.mu must be held.
+func (b *LocalBackend) notifyPacketFilterChangeLocked() {
+	for _, f := range b.extHost.Hooks().OnPacketFilterChange {
+		f()
 	}
 }
 
@@ -4708,7 +4720,7 @@ func (b *LocalBackend) notifyForSessionLocked(sess *watchSession, n *ipn.Notify)
 			if !ok {
 				continue
 			}
-			nCopy.PeersChanged = append(nCopy.PeersChanged, nv.AsStruct())
+			nCopy.PeersChanged = append(nCopy.PeersChanged, nv)
 		}
 	}
 	if stripPatches {
@@ -9297,14 +9309,23 @@ func (b *LocalBackend) ListProfiles() []ipn.LoginProfileView {
 // has the side effect of removing all profiles and reseting preferences. The
 // backend is left with a new profile, ready for StartLoginInterative to be
 // called to register it as new node.
+//
+// Unlike other control client resets, ResetAuth waits for the previous control
+// client to fully shut down before clearing the machine key, so an in-flight
+// login on the old client can't pair its cached old machine key with the newly
+// generated machine key set. ResetAuth is rarely used (only from the macOS,
+// iOS, and Windows GUIs to remove all accounts), so the extra latency is fine.
 func (b *LocalBackend) ResetAuth() error {
 	b.mu.Lock()
+	// Loop in case a new control client was started while b.mu was released.
+	for b.cc != nil {
+		prevCC := b.resetControlClientLocked()
+		b.mu.Unlock()
+		prevCC.Shutdown() // without b.mu; the old client's goroutines may need it
+		b.mu.Lock()
+	}
 	defer b.mu.Unlock()
 
-	if prevCC := b.resetControlClientLocked(); prevCC != nil {
-		// Shutdown outside of b.mu to avoid deadlocks.
-		b.goTracker.Go(prevCC.Shutdown)
-	}
 	if err := b.clearMachineKeyLocked(); err != nil {
 		return err
 	}
