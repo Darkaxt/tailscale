@@ -5,56 +5,151 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"testing"
+	"time"
 )
 
+type fakeExitError struct {
+	code int
+}
+
+func (e fakeExitError) Error() string { return fmt.Sprintf("exit status %d", e.code) }
+func (e fakeExitError) ExitCode() int { return e.code }
+
+type fakeChildStep struct {
+	runFor time.Duration
+	err    error
+}
+
 type fakeChild struct {
-	err error
+	onWait func() error
 }
 
-func (c fakeChild) Wait() error { return c.err }
+func (c fakeChild) Wait() error { return c.onWait() }
 
-func TestSupervisorStopsAfterExplicitTrayExit(t *testing.T) {
-	starts := 0
-	err := runSupervisor(func() (childProcess, error) {
-		starts++
-		return fakeChild{}, nil
-	}, 3)
-	if err != nil {
-		t.Fatal(err)
+func TestSupervisor(t *testing.T) {
+	tests := []struct {
+		name       string
+		steps      []fakeChildStep
+		wantStarts int
+		wantSleeps int
+		wantErr    bool
+	}{
+		{
+			name: "quit_exit_code_stops_supervisor",
+			steps: []fakeChildStep{
+				{runFor: 10 * time.Second, err: fakeExitError{code: trayUserQuitExitCode}},
+			},
+			wantStarts: 1,
+			wantSleeps: 0,
+			wantErr:    false,
+		},
+		{
+			name: "clean_exit_zero_restarts_then_quit_stops",
+			steps: []fakeChildStep{
+				{runFor: 10 * time.Second, err: nil},
+				{runFor: 10 * time.Second, err: fakeExitError{code: trayUserQuitExitCode}},
+			},
+			wantStarts: 2,
+			wantSleeps: 1,
+			wantErr:    false,
+		},
+		{
+			name: "crash_restarts_then_quit_stops",
+			steps: []fakeChildStep{
+				{runFor: 2 * time.Second, err: errors.New("crash")},
+				{runFor: 2 * time.Second, err: fakeExitError{code: 1}},
+				{runFor: 2 * time.Second, err: fakeExitError{code: trayUserQuitExitCode}},
+			},
+			wantStarts: 3,
+			wantSleeps: 2,
+			wantErr:    false,
+		},
+		{
+			name: "crash_loop_hits_limit",
+			steps: []fakeChildStep{
+				{runFor: 2 * time.Second, err: errors.New("crash")},
+				{runFor: 2 * time.Second, err: errors.New("crash")},
+				{runFor: 2 * time.Second, err: errors.New("crash")},
+				{runFor: 2 * time.Second, err: errors.New("crash")},
+			},
+			wantStarts: 4,
+			wantSleeps: 3,
+			wantErr:    true,
+		},
+		{
+			name: "clean_exit_loop_hits_limit",
+			steps: []fakeChildStep{
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 2 * time.Second, err: nil},
+			},
+			wantStarts: 4,
+			wantSleeps: 3,
+			wantErr:    true,
+		},
+		{
+			name: "long_run_resets_restart_count",
+			steps: []fakeChildStep{
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 5 * time.Minute, err: nil},
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 10 * time.Second, err: fakeExitError{code: trayUserQuitExitCode}},
+			},
+			wantStarts: 6,
+			wantSleeps: 5,
+			wantErr:    false,
+		},
 	}
-	if starts != 1 {
-		t.Fatalf("starts = %d, want 1", starts)
-	}
-}
 
-func TestSupervisorRestartsAbnormalTrayExit(t *testing.T) {
-	starts := 0
-	err := runSupervisor(func() (childProcess, error) {
-		starts++
-		if starts == 1 {
-			return fakeChild{err: errors.New("crash")}, nil
-		}
-		return fakeChild{}, nil
-	}, 3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if starts != 2 {
-		t.Fatalf("starts = %d, want 2", starts)
-	}
-}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
+			starts := 0
+			var sleeps []time.Duration
 
-func TestSupervisorBoundsAbnormalRestartLoop(t *testing.T) {
-	starts := 0
-	err := runSupervisor(func() (childProcess, error) {
-		starts++
-		return fakeChild{err: errors.New("crash")}, nil
-	}, 3)
-	if err == nil {
-		t.Fatal("runSupervisor unexpectedly accepted a persistent crash loop")
-	}
-	if starts != 4 {
-		t.Fatalf("starts = %d, want initial start plus 3 restarts", starts)
+			err := runSupervisorWithConfig(func() (childProcess, error) {
+				if starts >= len(tc.steps) {
+					t.Fatalf("unexpected start #%d (only %d steps configured)", starts+1, len(tc.steps))
+				}
+				step := tc.steps[starts]
+				starts++
+				return fakeChild{
+					onWait: func() error {
+						now = now.Add(step.runFor)
+						return step.err
+					},
+				}, nil
+			}, supervisorConfig{
+				maxRestarts:  3,
+				restartDelay: 3 * time.Second,
+				resetAfter:   5 * time.Minute,
+				now:          func() time.Time { return now },
+				sleep: func(d time.Duration) {
+					sleeps = append(sleeps, d)
+					now = now.Add(d)
+				},
+				logf: func(string, ...any) {},
+			})
+
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if starts != tc.wantStarts {
+				t.Fatalf("starts = %d, want %d", starts, tc.wantStarts)
+			}
+			if len(sleeps) != tc.wantSleeps {
+				t.Fatalf("sleeps = %d, want %d", len(sleeps), tc.wantSleeps)
+			}
+			for i, d := range sleeps {
+				if d != 3*time.Second {
+					t.Fatalf("sleep[%d] = %s, want 3s", i, d)
+				}
+			}
+		})
 	}
 }

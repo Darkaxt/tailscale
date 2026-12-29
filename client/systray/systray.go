@@ -67,7 +67,8 @@ func (menu *Menu) Run(client *local.Client) {
 	defer signal.Stop(interrupt)
 	go func() {
 		select {
-		case <-interrupt:
+		case sig := <-interrupt:
+			menu.setExitReason(fmt.Sprintf("signal %s", sig))
 			systray.Quit()
 		case <-menu.bgCtx.Done():
 		}
@@ -90,6 +91,9 @@ type Menu struct {
 	// ProductName customizes the visible tray identity. The zero value keeps
 	// upstream Tailscale branding for existing callers.
 	ProductName string
+
+	quitRequested atomic.Bool
+	exitReason    atomic.Value // string
 
 	lc          *local.Client
 	status      *ipnstate.Status
@@ -730,6 +734,8 @@ func (menu *Menu) eventLoop(ctx context.Context) {
 			}
 
 		case <-menu.quit.ClickedCh:
+			menu.quitRequested.Store(true)
+			menu.setExitReason("quit")
 			systray.Quit()
 		}
 	}
@@ -1104,9 +1110,25 @@ func newMullvadPeers(status *ipnstate.Status) mullvadPeers {
 	return mullvadPeers{countries}
 }
 
+// QuitRequested reports whether the menu exited because the user chose Quit.
+func (menu *Menu) QuitRequested() bool {
+	return menu.quitRequested.Load()
+}
+
+func (menu *Menu) setExitReason(reason string) {
+	menu.exitReason.CompareAndSwap(nil, reason)
+}
+
 // onExit is called by the systray package when the menu is exiting.
 func (menu *Menu) onExit() {
-	log.Printf("exiting")
+	reason, _ := menu.exitReason.Load().(string)
+	if reason == "" {
+		reason = "window closed or session end"
+	}
+	log.Printf("exiting (reason=%s)", reason)
+	// Ensure the systray message loop terminates even if onExit was triggered
+	// by WM_ENDSESSION without a subsequent PostQuitMessage.
+	go systray.Quit()
 	menu.mu.Lock()
 	defer menu.mu.Unlock()
 	if menu.bgCancel != nil {

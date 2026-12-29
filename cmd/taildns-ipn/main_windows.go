@@ -22,14 +22,20 @@ import (
 
 const childArg = "--taildns-tray-child"
 
+var supervisorMutexName = "TailDNS.Tray.Supervisor"
+
 func main() {
 	configureLog()
 	if len(os.Args) == 2 && os.Args[1] == childArg {
-		(&systray.Menu{ProductName: "TailDNS"}).Run(&local.Client{})
+		menu := &systray.Menu{ProductName: "TailDNS"}
+		menu.Run(&local.Client{})
+		if menu.QuitRequested() {
+			os.Exit(trayUserQuitExitCode)
+		}
 		return
 	}
 
-	mutex, err := winutil.CreateAppMutex("TailDNS.Tray.Supervisor")
+	mutex, err := winutil.CreateAppMutex(supervisorMutexName)
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return
 	}
