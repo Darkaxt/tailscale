@@ -544,7 +544,7 @@ func (menu *Menu) rebuild() {
 			}
 		})
 	}
-	about := systray.AddMenuItem("About TailDNS "+version.Long(), "Open TailDNS project and releases")
+	about := systray.AddMenuItem("About TailDNS "+displayVersion(version.Long()), "Open TailDNS project and releases")
 	onClick(ctx, about, func(context.Context) {
 		if err := webbrowser.Open("https://github.com/Darkaxt/TailDNS"); err != nil {
 			log.Printf("opening TailDNS project: %v", err)
@@ -1112,6 +1112,15 @@ func newMullvadPeers(status *ipnstate.Status) mullvadPeers {
 		}
 	}
 	return mullvadPeers{countries}
+}
+
+// displayVersion formats internal "<upstream>-taildns.<n>" versions as
+// "<upstream>.<n>" for user-facing tray UI.
+func displayVersion(long string) string {
+	if base, seq, ok := strings.Cut(long, "-taildns."); ok && base != "" && seq != "" {
+		return base + "." + seq
+	}
+	return long
 }
 
 // QuitRequested reports whether the menu exited because the user chose Quit.

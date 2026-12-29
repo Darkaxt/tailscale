@@ -51,7 +51,7 @@ type releaseManifest struct {
 }
 
 func (m releaseManifest) version() string {
-	return fmt.Sprintf("%s+%d", m.UpstreamVersion, m.Sequence)
+	return fmt.Sprintf("%s.%d", m.UpstreamVersion, m.Sequence)
 }
 
 type machineIdentity struct {

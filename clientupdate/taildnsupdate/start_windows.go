@@ -38,8 +38,8 @@ func StartLatest(ctx context.Context, logf logger.Logf) error {
 	cmd := exec.Command(installer, "-action", "update", "-payload", payload)
 	cmd.SysProcAttr = &windows.SysProcAttr{CreationFlags: installerCreationFlags}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("starting TailDNS %s+%d updater: %w", manifest.UpstreamVersion, manifest.Sequence, err)
+		return fmt.Errorf("starting TailDNS %s.%d updater: %w", manifest.UpstreamVersion, manifest.Sequence, err)
 	}
-	logf("TailDNS update: started %s+%d installer", manifest.UpstreamVersion, manifest.Sequence)
+	logf("TailDNS update: started %s.%d installer", manifest.UpstreamVersion, manifest.Sequence)
 	return nil
 }
