@@ -30,11 +30,12 @@ func (c fakeChild) Wait() error { return c.onWait() }
 
 func TestSupervisor(t *testing.T) {
 	tests := []struct {
-		name       string
-		steps      []fakeChildStep
-		wantStarts int
-		wantSleeps int
-		wantErr    bool
+		name           string
+		steps          []fakeChildStep
+		shuttingDown   []bool
+		wantStarts     int
+		wantSleeps     int
+		wantErr        bool
 	}{
 		{
 			name: "quit_exit_code_stops_supervisor",
@@ -104,12 +105,24 @@ func TestSupervisor(t *testing.T) {
 			wantSleeps: 5,
 			wantErr:    false,
 		},
+		{
+			name: "held_while_shutting_down_then_restarts_after_cancel",
+			steps: []fakeChildStep{
+				{runFor: 2 * time.Second, err: nil},
+				{runFor: 10 * time.Second, err: fakeExitError{code: trayUserQuitExitCode}},
+			},
+			shuttingDown: []bool{true, true, false},
+			wantStarts:   2,
+			wantSleeps:   3,
+			wantErr:      false,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			now := time.Date(2026, 12, 29, 8, 0, 0, 0, time.UTC)
 			starts := 0
+			shutdownChecks := 0
 			var sleeps []time.Duration
 
 			err := runSupervisorWithConfig(func() (childProcess, error) {
@@ -134,6 +147,14 @@ func TestSupervisor(t *testing.T) {
 					now = now.Add(d)
 				},
 				logf: func(string, ...any) {},
+				isShuttingDown: func() bool {
+					if shutdownChecks >= len(tc.shuttingDown) {
+						return false
+					}
+					v := tc.shuttingDown[shutdownChecks]
+					shutdownChecks++
+					return v
+				},
 			})
 
 			if (err != nil) != tc.wantErr {

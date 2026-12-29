@@ -92,6 +92,10 @@ type Menu struct {
 	// upstream Tailscale branding for existing callers.
 	ProductName string
 
+	// ExternalExitReason, if set, is called in onExit when the tray exits
+	// without Quit or a signal, to report a platform-specific reason.
+	ExternalExitReason func() string
+
 	quitRequested atomic.Bool
 	exitReason    atomic.Value // string
 
@@ -1122,8 +1126,11 @@ func (menu *Menu) setExitReason(reason string) {
 // onExit is called by the systray package when the menu is exiting.
 func (menu *Menu) onExit() {
 	reason, _ := menu.exitReason.Load().(string)
+	if reason == "" && menu.ExternalExitReason != nil {
+		reason = menu.ExternalExitReason()
+	}
 	if reason == "" {
-		reason = "window closed or session end"
+		reason = "external"
 	}
 	log.Printf("exiting (reason=%s)", reason)
 	// Ensure the systray message loop terminates even if onExit was triggered

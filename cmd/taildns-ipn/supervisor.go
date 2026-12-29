@@ -30,22 +30,24 @@ type exitCoder interface {
 type childStarter func() (childProcess, error)
 
 type supervisorConfig struct {
-	maxRestarts  int
-	restartDelay time.Duration
-	resetAfter   time.Duration
-	now          func() time.Time
-	sleep        func(time.Duration)
-	logf         func(format string, args ...any)
+	maxRestarts    int
+	restartDelay   time.Duration
+	resetAfter     time.Duration
+	now            func() time.Time
+	sleep          func(time.Duration)
+	logf           func(format string, args ...any)
+	isShuttingDown func() bool
 }
 
 func runSupervisor(start childStarter, maxRestarts int) error {
 	return runSupervisorWithConfig(start, supervisorConfig{
-		maxRestarts:  maxRestarts,
-		restartDelay: defaultRestartDelay,
-		resetAfter:   defaultResetAfter,
-		now:          time.Now,
-		sleep:        time.Sleep,
-		logf:         log.Printf,
+		maxRestarts:    maxRestarts,
+		restartDelay:   defaultRestartDelay,
+		resetAfter:     defaultResetAfter,
+		now:            time.Now,
+		sleep:          time.Sleep,
+		logf:           log.Printf,
+		isShuttingDown: isSessionShuttingDown,
 	})
 }
 
@@ -91,6 +93,14 @@ func runSupervisorWithConfig(start childStarter, cfg supervisorConfig) error {
 		cfg.logf("TailDNS tray child exited (exit_code=%d, err=%v, uptime=%s); restarting in %s (%d/%d)", exitCode, waitErr, uptime.Round(time.Millisecond), cfg.restartDelay, consecutiveRestarts, cfg.maxRestarts)
 		if cfg.restartDelay > 0 {
 			cfg.sleep(cfg.restartDelay)
+		}
+		if cfg.isShuttingDown != nil {
+			for cfg.isShuttingDown() {
+				cfg.logf("TailDNS tray supervisor holding restart while Windows session is shutting down")
+				if cfg.restartDelay > 0 {
+					cfg.sleep(cfg.restartDelay)
+				}
+			}
 		}
 	}
 }
