@@ -6,6 +6,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -111,7 +112,8 @@ func TestSupervisor(t *testing.T) {
 				{runFor: 2 * time.Second, err: nil},
 				{runFor: 10 * time.Second, err: fakeExitError{code: trayUserQuitExitCode}},
 			},
-			shuttingDown: []bool{true, true, false},
+			// First true enters hold, next two keep holding, false exits hold.
+			shuttingDown: []bool{true, true, true, false},
 			wantStarts:   2,
 			wantSleeps:   3,
 			wantErr:      false,
@@ -124,6 +126,7 @@ func TestSupervisor(t *testing.T) {
 			starts := 0
 			shutdownChecks := 0
 			var sleeps []time.Duration
+			var logs []string
 
 			err := runSupervisorWithConfig(func() (childProcess, error) {
 				if starts >= len(tc.steps) {
@@ -146,7 +149,9 @@ func TestSupervisor(t *testing.T) {
 					sleeps = append(sleeps, d)
 					now = now.Add(d)
 				},
-				logf: func(string, ...any) {},
+				logf: func(format string, args ...any) {
+					logs = append(logs, fmt.Sprintf(format, args...))
+				},
 				isShuttingDown: func() bool {
 					if shutdownChecks >= len(tc.shuttingDown) {
 						return false
@@ -171,6 +176,29 @@ func TestSupervisor(t *testing.T) {
 					t.Fatalf("sleep[%d] = %s, want 3s", i, d)
 				}
 			}
+			if len(tc.shuttingDown) > 0 {
+				var holdStarts, holdEnds int
+				for _, line := range logs {
+					if strings.Contains(line, "holding restart while Windows session is shutting down") {
+						holdStarts++
+					}
+					if strings.Contains(line, "resuming restart after Windows session shutdown cleared") {
+						holdEnds++
+					}
+				}
+				if holdStarts != 1 || holdEnds != 1 {
+					t.Fatalf("shutdown hold logs: starts=%d ends=%d, want 1 and 1 (logs=%q)", holdStarts, holdEnds, logs)
+				}
+			}
 		})
+	}
+}
+
+func TestChildExitCode(t *testing.T) {
+	if got := childExitCode(true); got != trayUserQuitExitCode {
+		t.Fatalf("childExitCode(true) = %d, want %d", got, trayUserQuitExitCode)
+	}
+	if got := childExitCode(false); got != 0 {
+		t.Fatalf("childExitCode(false) = %d, want 0", got)
 	}
 }

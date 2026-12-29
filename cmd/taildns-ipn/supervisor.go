@@ -94,15 +94,23 @@ func runSupervisorWithConfig(start childStarter, cfg supervisorConfig) error {
 		if cfg.restartDelay > 0 {
 			cfg.sleep(cfg.restartDelay)
 		}
-		if cfg.isShuttingDown != nil {
+		if cfg.isShuttingDown != nil && cfg.isShuttingDown() {
+			cfg.logf("TailDNS tray supervisor holding restart while Windows session is shutting down")
 			for cfg.isShuttingDown() {
-				cfg.logf("TailDNS tray supervisor holding restart while Windows session is shutting down")
 				if cfg.restartDelay > 0 {
 					cfg.sleep(cfg.restartDelay)
 				}
 			}
+			cfg.logf("TailDNS tray supervisor resuming restart after Windows session shutdown cleared")
 		}
 	}
+}
+
+func childExitCode(quitRequested bool) int {
+	if quitRequested {
+		return trayUserQuitExitCode
+	}
+	return 0
 }
 
 func exitCodeFromError(err error) (int, bool) {

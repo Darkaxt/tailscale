@@ -49,8 +49,8 @@ func main() {
 			},
 		}
 		menu.Run(&local.Client{})
-		if menu.QuitRequested() {
-			os.Exit(trayUserQuitExitCode)
+		if code := childExitCode(menu.QuitRequested()); code != 0 {
+			os.Exit(code)
 		}
 		return
 	}

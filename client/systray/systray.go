@@ -738,9 +738,7 @@ func (menu *Menu) eventLoop(ctx context.Context) {
 			}
 
 		case <-menu.quit.ClickedCh:
-			menu.quitRequested.Store(true)
-			menu.setExitReason("quit")
-			systray.Quit()
+			menu.onQuitClicked()
 		}
 	}
 }
@@ -1114,34 +1112,9 @@ func newMullvadPeers(status *ipnstate.Status) mullvadPeers {
 	return mullvadPeers{countries}
 }
 
-// displayVersion formats internal "<upstream>-taildns.<n>" versions as
-// "<upstream>.<n>" for user-facing tray UI.
-func displayVersion(long string) string {
-	if base, seq, ok := strings.Cut(long, "-taildns."); ok && base != "" && seq != "" {
-		return base + "." + seq
-	}
-	return long
-}
-
-// QuitRequested reports whether the menu exited because the user chose Quit.
-func (menu *Menu) QuitRequested() bool {
-	return menu.quitRequested.Load()
-}
-
-func (menu *Menu) setExitReason(reason string) {
-	menu.exitReason.CompareAndSwap(nil, reason)
-}
-
 // onExit is called by the systray package when the menu is exiting.
 func (menu *Menu) onExit() {
-	reason, _ := menu.exitReason.Load().(string)
-	if reason == "" && menu.ExternalExitReason != nil {
-		reason = menu.ExternalExitReason()
-	}
-	if reason == "" {
-		reason = "external"
-	}
-	log.Printf("exiting (reason=%s)", reason)
+	log.Printf("exiting (reason=%s)", menu.resolveExitReason())
 	// Ensure the systray message loop terminates even if onExit was triggered
 	// by WM_ENDSESSION without a subsequent PostQuitMessage.
 	go systray.Quit()
