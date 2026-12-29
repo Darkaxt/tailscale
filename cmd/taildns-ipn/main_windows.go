@@ -20,16 +20,42 @@ import (
 	"tailscale.com/util/winutil"
 )
 
-const childArg = "--taildns-tray-child"
+const (
+	childArg       = "--taildns-tray-child"
+	smShuttingDown = 0x2000
+)
+
+var (
+	supervisorMutexName  = "TailDNS.Tray.Supervisor"
+	user32DLL            = windows.NewLazySystemDLL("user32.dll")
+	procGetSystemMetrics = user32DLL.NewProc("GetSystemMetrics")
+)
+
+func isSessionShuttingDown() bool {
+	ret, _, _ := procGetSystemMetrics.Call(smShuttingDown)
+	return ret != 0
+}
 
 func main() {
 	configureLog()
 	if len(os.Args) == 2 && os.Args[1] == childArg {
-		(&systray.Menu{ProductName: "TailDNS"}).Run(&local.Client{})
+		menu := &systray.Menu{
+			ProductName: "TailDNS",
+			ExternalExitReason: func() string {
+				if isSessionShuttingDown() {
+					return "session ending"
+				}
+				return "window closed"
+			},
+		}
+		menu.Run(&local.Client{})
+		if code := childExitCode(menu.QuitRequested()); code != 0 {
+			os.Exit(code)
+		}
 		return
 	}
 
-	mutex, err := winutil.CreateAppMutex("TailDNS.Tray.Supervisor")
+	mutex, err := winutil.CreateAppMutex(supervisorMutexName)
 	if errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return
 	}
@@ -50,7 +76,7 @@ func main() {
 			return nil, err
 		}
 		return cmd, nil
-	}, 3)
+	}, 3, isSessionShuttingDown)
 	if err != nil {
 		log.Print(err)
 	}

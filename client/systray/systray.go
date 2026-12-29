@@ -67,7 +67,8 @@ func (menu *Menu) Run(client *local.Client) {
 	defer signal.Stop(interrupt)
 	go func() {
 		select {
-		case <-interrupt:
+		case sig := <-interrupt:
+			menu.setExitReason(fmt.Sprintf("signal %s", sig))
 			systray.Quit()
 		case <-menu.bgCtx.Done():
 		}
@@ -90,6 +91,13 @@ type Menu struct {
 	// ProductName customizes the visible tray identity. The zero value keeps
 	// upstream Tailscale branding for existing callers.
 	ProductName string
+
+	// ExternalExitReason, if set, is called in onExit when the tray exits
+	// without Quit or a signal, to report a platform-specific reason.
+	ExternalExitReason func() string
+
+	quitRequested atomic.Bool
+	exitReason    atomic.Value // string
 
 	lc          *local.Client
 	status      *ipnstate.Status
@@ -536,7 +544,7 @@ func (menu *Menu) rebuild() {
 			}
 		})
 	}
-	about := systray.AddMenuItem("About TailDNS "+version.Long(), "Open TailDNS project and releases")
+	about := systray.AddMenuItem("About TailDNS "+displayVersion(version.Long()), "Open TailDNS project and releases")
 	onClick(ctx, about, func(context.Context) {
 		if err := webbrowser.Open("https://github.com/Darkaxt/TailDNS"); err != nil {
 			log.Printf("opening TailDNS project: %v", err)
@@ -730,7 +738,7 @@ func (menu *Menu) eventLoop(ctx context.Context) {
 			}
 
 		case <-menu.quit.ClickedCh:
-			systray.Quit()
+			menu.onQuitClicked()
 		}
 	}
 }
@@ -1106,7 +1114,10 @@ func newMullvadPeers(status *ipnstate.Status) mullvadPeers {
 
 // onExit is called by the systray package when the menu is exiting.
 func (menu *Menu) onExit() {
-	log.Printf("exiting")
+	log.Printf("exiting (reason=%s)", menu.resolveExitReason())
+	// Ensure the systray message loop terminates even if onExit was triggered
+	// by WM_ENDSESSION without a subsequent PostQuitMessage.
+	go systray.Quit()
 	menu.mu.Lock()
 	defer menu.mu.Unlock()
 	if menu.bgCancel != nil {

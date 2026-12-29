@@ -3,7 +3,7 @@ name: TailDNS Windows release
 on:
   push:
     tags:
-      - 'windows-v*\+*'
+      - 'windows-v*.*.*.*'
 
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:GITHUB_REF_NAME -notmatch '^windows-v([0-9]+\.[0-9]+\.[0-9]+)\+([1-9][0-9]*)$') {
+          if ($env:GITHUB_REF_NAME -notmatch '^windows-v([0-9]+\.[0-9]+\.[0-9]+)\.([1-9][0-9]*)$') {
             throw "Invalid TailDNS Windows tag: $env:GITHUB_REF_NAME"
           }
           $upstream = $Matches[1]
@@ -156,7 +156,7 @@ jobs:
           diff -u \
             <(printf '%s\n' README.md TAILSCALE-CORE-LICENSE.txt taildns-installer.exe taildns-ipn.exe taildns-windows-update.json taildns.exe taildnsd.exe tailscale.exe) \
             <(find candidate -maxdepth 1 -type f -printf '%f\n' | sort)
-          if [[ "$GITHUB_REF_NAME" =~ ^windows-v([0-9]+\.[0-9]+\.[0-9]+)\+([1-9][0-9]*)$ ]]; then
+          if [[ "$GITHUB_REF_NAME" =~ ^windows-v([0-9]+\.[0-9]+\.[0-9]+)\.([1-9][0-9]*)$ ]]; then
             upstream="${BASH_REMATCH[1]}"
             sequence="${BASH_REMATCH[2]}"
           else

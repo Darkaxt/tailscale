@@ -292,3 +292,63 @@ func TestReplaceFromPayloadGivesUpAfterRetryWindow(t *testing.T) {
 		t.Fatalf("staged file left behind: %v", err)
 	}
 }
+
+func TestShouldRestartTailDNSTrayAfterRollback(t *testing.T) {
+	paths := installPaths{Tray: `C:\Program Files\Tailscale\taildns-ipn.exe`}
+	trayCmd := tailDNSRunCommand(paths.Tray)
+
+	tests := []struct {
+		name   string
+		record startupRecord
+		want   bool
+	}{
+		{
+			name: "failed_update_rollback_restarts_taildns_tray",
+			record: startupRecord{
+				TailDNSRunValue:    registryValueRecord{Existed: true, Value: trayCmd},
+				OfficialGUIRunning: false,
+			},
+			want: true,
+		},
+		{
+			name: "rollback_to_official_gui_does_not_start_taildns_tray",
+			record: startupRecord{
+				TailDNSRunValue:    registryValueRecord{Existed: false},
+				OfficialGUIRunning: true,
+			},
+			want: false,
+		},
+		{
+			name: "uninstall_without_prior_run_value_does_not_start_tray",
+			record: startupRecord{
+				TailDNSRunValue:    registryValueRecord{Existed: false},
+				OfficialGUIRunning: false,
+			},
+			want: false,
+		},
+		{
+			name: "different_run_value_does_not_start_tray",
+			record: startupRecord{
+				TailDNSRunValue:    registryValueRecord{Existed: true, Value: `"C:\Other\tray.exe"`},
+				OfficialGUIRunning: false,
+			},
+			want: false,
+		},
+		{
+			name: "official_gui_running_takes_precedence",
+			record: startupRecord{
+				TailDNSRunValue:    registryValueRecord{Existed: true, Value: trayCmd},
+				OfficialGUIRunning: true,
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldRestartTailDNSTrayAfterRollback(paths, tc.record); got != tc.want {
+				t.Fatalf("shouldRestartTailDNSTrayAfterRollback() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

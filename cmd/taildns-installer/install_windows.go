@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -683,7 +684,18 @@ func restoreStartup(paths installPaths, record startupRecord) error {
 			return fmt.Errorf("restarting official GUI after rollback: %w", err)
 		}
 	}
+	if shouldRestartTailDNSTrayAfterRollback(paths, record) {
+		if err := winutil.StartProcessAsCurrentGUIUser(paths.Tray, nil); err != nil {
+			log.Printf("warning: restarting TailDNS tray after rollback: %v", err)
+		}
+	}
 	return nil
+}
+
+func shouldRestartTailDNSTrayAfterRollback(paths installPaths, record startupRecord) bool {
+	return !record.OfficialGUIRunning &&
+		record.TailDNSRunValue.Existed &&
+		record.TailDNSRunValue.Value == tailDNSRunCommand(paths.Tray)
 }
 
 func verifyActiveStartup(paths installPaths, record startupRecord) error {
@@ -756,27 +768,71 @@ func processPathRunning(executable string) (bool, error) {
 	return len(handles) != 0, nil
 }
 
+const (
+	maxTerminateRounds     = 5
+	terminateWaitTimeoutMS = 10_000
+)
+
 func terminateProcessesByPath(executable string) error {
+	for round := 0; round < maxTerminateRounds; round++ {
+		handles, err := processHandlesByPath(executable)
+		if err != nil {
+			return err
+		}
+		if len(handles) == 0 {
+			return nil
+		}
+		terminated := 0
+		var termErr error
+		for _, handle := range handles {
+			if err := windows.TerminateProcess(handle, 0); err != nil {
+				if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+					continue
+				}
+				termErr = err
+				break
+			}
+			terminated++
+		}
+		if termErr != nil {
+			for _, handle := range handles {
+				windows.CloseHandle(handle)
+			}
+			return termErr
+		}
+		anyExited := false
+		var waitErr error
+		for _, handle := range handles {
+			event, err := windows.WaitForSingleObject(handle, terminateWaitTimeoutMS)
+			if err != nil {
+				waitErr = err
+				break
+			}
+			if event == uint32(windows.WAIT_OBJECT_0) {
+				anyExited = true
+			}
+		}
+		for _, handle := range handles {
+			windows.CloseHandle(handle)
+		}
+		if waitErr != nil {
+			return waitErr
+		}
+		if terminated == 0 && !anyExited {
+			return nil
+		}
+	}
 	handles, err := processHandlesByPath(executable)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		for _, handle := range handles {
-			windows.CloseHandle(handle)
-		}
-	}()
 	for _, handle := range handles {
-		if err := windows.TerminateProcess(handle, 0); err != nil && !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return err
-		}
+		windows.CloseHandle(handle)
 	}
-	for _, handle := range handles {
-		if _, err := windows.WaitForSingleObject(handle, windows.INFINITE); err != nil {
-			return err
-		}
+	if len(handles) == 0 {
+		return nil
 	}
-	return nil
+	return fmt.Errorf("processes for %s still running after %d termination rounds", executable, maxTerminateRounds)
 }
 
 func restoreRecord(service *mgr.Service, paths installPaths, record deploymentRecord) error {

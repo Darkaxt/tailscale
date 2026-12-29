@@ -55,7 +55,7 @@ inbox. See the [receive and delivery specification](windows-taildrop.md).
 
 ## Supported installation
 
-Each `windows-v<upstream-version>+<sequence>` GitHub release contains a native
+Each `windows-v<upstream-version>.<sequence>` GitHub release contains a native
 `taildns-installer.exe`, the matching daemon, CLI, resolver and
 `taildns-ipn.exe` tray client, plus a signed update manifest. Extract the ZIP
 and run from an elevated PowerShell:
