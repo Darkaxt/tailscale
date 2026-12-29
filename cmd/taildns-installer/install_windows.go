@@ -768,7 +768,10 @@ func processPathRunning(executable string) (bool, error) {
 	return len(handles) != 0, nil
 }
 
-const maxTerminateRounds = 5
+const (
+	maxTerminateRounds     = 5
+	terminateWaitTimeoutMS = 10_000
+)
 
 func terminateProcessesByPath(executable string) error {
 	for round := 0; round < maxTerminateRounds; round++ {
@@ -779,7 +782,7 @@ func terminateProcessesByPath(executable string) error {
 		if len(handles) == 0 {
 			return nil
 		}
-		var terminated []windows.Handle
+		terminated := 0
 		var termErr error
 		for _, handle := range handles {
 			if err := windows.TerminateProcess(handle, 0); err != nil {
@@ -789,7 +792,7 @@ func terminateProcessesByPath(executable string) error {
 				termErr = err
 				break
 			}
-			terminated = append(terminated, handle)
+			terminated++
 		}
 		if termErr != nil {
 			for _, handle := range handles {
@@ -797,17 +800,16 @@ func terminateProcessesByPath(executable string) error {
 			}
 			return termErr
 		}
-		if len(terminated) == 0 {
-			for _, handle := range handles {
-				windows.CloseHandle(handle)
-			}
-			return nil
-		}
+		anyExited := false
 		var waitErr error
-		for _, handle := range terminated {
-			if _, err := windows.WaitForSingleObject(handle, windows.INFINITE); err != nil {
+		for _, handle := range handles {
+			event, err := windows.WaitForSingleObject(handle, terminateWaitTimeoutMS)
+			if err != nil {
 				waitErr = err
 				break
+			}
+			if event == uint32(windows.WAIT_OBJECT_0) {
+				anyExited = true
 			}
 		}
 		for _, handle := range handles {
@@ -815,6 +817,9 @@ func terminateProcessesByPath(executable string) error {
 		}
 		if waitErr != nil {
 			return waitErr
+		}
+		if terminated == 0 && !anyExited {
+			return nil
 		}
 	}
 	handles, err := processHandlesByPath(executable)
