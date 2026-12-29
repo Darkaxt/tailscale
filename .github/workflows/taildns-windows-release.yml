@@ -21,6 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Validate immutable release identity
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -29,6 +31,40 @@ jobs:
           }
           $upstream = $Matches[1]
           $sequence = [uint64]$Matches[2]
+          $publishedTags = & gh release list --repo $env:GITHUB_REPOSITORY --limit 100 --json tagName,isDraft --jq '.[] | select(.isDraft == false) | .tagName'
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to list published releases for $env:GITHUB_REPOSITORY"
+          }
+          $previousTag = $null
+          $previousParts = $null
+          foreach ($tag in @($publishedTags)) {
+            if ($tag -eq $env:GITHUB_REF_NAME) { continue }
+            if ($tag -match '^windows-v([0-9]+)\.([0-9]+)\.([0-9]+)(?:\+|\.)([1-9][0-9]*)$') {
+              $parts = @([uint64]$Matches[1], [uint64]$Matches[2], [uint64]$Matches[3], [uint64]$Matches[4])
+              $isHigher = $null -eq $previousParts
+              if (-not $isHigher) {
+                for ($i = 0; $i -lt 4; $i++) {
+                  if ($parts[$i] -gt $previousParts[$i]) { $isHigher = $true; break }
+                  if ($parts[$i] -lt $previousParts[$i]) { break }
+                }
+              }
+              if ($isHigher) {
+                $previousTag = $tag
+                $previousParts = $parts
+              }
+            }
+          }
+          if ($null -ne $previousTag) {
+            $currentParts = @($upstream.Split('.') | ForEach-Object { [uint64]$_ }) + @($sequence)
+            $strictlyAbove = $false
+            for ($i = 0; $i -lt 4; $i++) {
+              if ($currentParts[$i] -gt $previousParts[$i]) { $strictlyAbove = $true; break }
+              if ($currentParts[$i] -lt $previousParts[$i]) { break }
+            }
+            if (-not $strictlyAbove) {
+              throw "Release tag $env:GITHUB_REF_NAME must be strictly above highest published release $previousTag"
+            }
+          }
           $sourceVersion = (Get-Content -LiteralPath VERSION.txt -Raw).Trim()
           if ($sourceVersion -ne $upstream) {
             throw "Tag base $upstream does not match source version $sourceVersion"
@@ -202,6 +238,15 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists" >&2
             exit 1
+          fi
+          published_tags="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft --jq '.[] | select(.isDraft == false) | .tagName')"
+          previous_tag="$(printf '%s\n' "$published_tags" | awk -v self="$GITHUB_REF_NAME" '$0 != self' | sed -nE 's/^windows-v([0-9]+\.[0-9]+\.[0-9]+)(\+|\.)([1-9][0-9]*)$/\1.\3 &/p' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1 | cut -d ' ' -f 2)"
+          if [[ -n "$previous_tag" ]]; then
+            release_order_ok="$(printf '%s\n%s\n' "$previous_tag" "$GITHUB_REF_NAME" | sed -nE 's/^windows-v([0-9]+)\.([0-9]+)\.([0-9]+)(\+|\.)([1-9][0-9]*)$/\1 \2 \3 \5/p' | awk 'NR==1{for(i=1;i<=4;i++)p[i]=$i+0} NR==2{for(i=1;i<=4;i++){c=$i+0; if(c>p[i]){print "ok"; exit} if(c<p[i]){exit}}}')"
+            if [[ "$release_order_ok" != "ok" ]]; then
+              echo "Release tag $GITHUB_REF_NAME must be strictly above highest published release $previous_tag" >&2
+              exit 1
+            fi
           fi
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           TailDNS Windows client ${GITHUB_REF_NAME#windows-v}.
