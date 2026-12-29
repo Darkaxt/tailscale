@@ -39,7 +39,7 @@ type supervisorConfig struct {
 	isShuttingDown func() bool
 }
 
-func runSupervisor(start childStarter, maxRestarts int) error {
+func runSupervisor(start childStarter, maxRestarts int, isShuttingDown func() bool) error {
 	return runSupervisorWithConfig(start, supervisorConfig{
 		maxRestarts:    maxRestarts,
 		restartDelay:   defaultRestartDelay,
@@ -47,7 +47,7 @@ func runSupervisor(start childStarter, maxRestarts int) error {
 		now:            time.Now,
 		sleep:          time.Sleep,
 		logf:           log.Printf,
-		isShuttingDown: isSessionShuttingDown,
+		isShuttingDown: isShuttingDown,
 	})
 }
 

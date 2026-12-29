@@ -30,12 +30,12 @@ func (c fakeChild) Wait() error { return c.onWait() }
 
 func TestSupervisor(t *testing.T) {
 	tests := []struct {
-		name           string
-		steps          []fakeChildStep
-		shuttingDown   []bool
-		wantStarts     int
-		wantSleeps     int
-		wantErr        bool
+		name         string
+		steps        []fakeChildStep
+		shuttingDown []bool
+		wantStarts   int
+		wantSleeps   int
+		wantErr      bool
 	}{
 		{
 			name: "quit_exit_code_stops_supervisor",

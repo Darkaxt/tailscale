@@ -76,7 +76,7 @@ func main() {
 			return nil, err
 		}
 		return cmd, nil
-	}, 3)
+	}, 3, isSessionShuttingDown)
 	if err != nil {
 		log.Print(err)
 	}
